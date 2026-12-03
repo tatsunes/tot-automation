@@ -8,3 +8,27 @@ punch:
   weekday_out: "20:00"
   holiday_out: "18:30"
   remark: "打刻漏れの為"
+
+# ジョブA: シフト登録
+shift:
+  sheet_id: 1vKqx9_Nor5PclfZUIL-NXrz8qU0xan47O-B2vsycW9Q
+  date_row: 2
+  weekday_row: 3
+  staff_rows: [5, 9]
+  name_col: 2
+  first_day_col: 3
+  section_label: "0058"
+  # シフト表の名前 -> ToT上の名前（行の表示テキストで照合）
+  name_map:
+    志賀: 志賀
+    中野: 高橋 舜太
+    奥山: 奥山
+    植村: 植村
+    山本: 山本
+  work_symbols: ["〇", "／", "新潟", "県央"]
+  off_symbols: ["✕"]
+  skip_symbols: ["有"]
+  # パターン名（空白は無視して照合）
+  work_pattern: "■社員9:40-19:30"
+  holiday_pattern: "◎日祝 社員9:40-18:00"
+  off_pattern: "公休・シフト休"

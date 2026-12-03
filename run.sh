@@ -1,11 +1,29 @@
 #!/bin/bash
 # 使い方: run.sh <python-script> [args...]  (例: run.sh login.py --role admin --dry-run)
 #         run.sh weekly [--dry-run]  週次ジョブ（ジョブB。--dry-run なしは本番送信）
+#         run.sh shift [--dry-run] [--month YYYY-MM]  月次シフト登録（ジョブA。--dry-run なしは本番保存・通知送信）
 set -u
 cd "$(dirname "$0")" || exit 1
 export TZ=Asia/Tokyo
 # 個人情報を含むログ・スクショを14日で削除
 find logs screenshots -type f -mtime +14 -delete 2>/dev/null
+
+if [ "${1:-}" = "shift" ]; then
+  shift
+  DRY=0
+  for a in "$@"; do [ "$a" = "--dry-run" ] && DRY=1; done
+  if [ "$DRY" -eq 1 ]; then
+    .venv/bin/python job_a.py "$@"
+  else
+    .venv/bin/python job_a.py --send "$@"
+  fi
+  rc=$?
+  if [ "$DRY" -eq 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+    echo "[$(date -Iseconds)] job_a 異常終了 rc=$rc 保険通知を送信"
+    .venv/bin/python notify.py --test --message "ToTシフト登録ジョブが異常終了しました（ログ: $PWD/logs/cron.log）"
+  fi
+  exit 0
+fi
 
 if [ "${1:-}" != "weekly" ]; then
   exec .venv/bin/python "$@"
