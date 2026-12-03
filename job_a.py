@@ -110,7 +110,9 @@ def summarize(entries: list[Entry]) -> dict[str, dict[str, int]]:
     return out
 
 
-def build_message(year: int, month: int, o: Outcome, dry_run: bool) -> str:
+def build_message(
+    year: int, month: int, o: Outcome, dry_run: bool, hold_until: str | None = None
+) -> str:
     tag = "（dry-run: 保存していません）" if dry_run else ""
     lines = [
         f"[ToTシフト登録]{tag}",
@@ -118,6 +120,8 @@ def build_message(year: int, month: int, o: Outcome, dry_run: bool) -> str:
     ]
     total = {k: sum(1 for e in o.entries if e.kind == k) for k in KIND_LABEL}
     label = "登録予定" if dry_run or not o.saved else "登録"
+    if hold_until and not dry_run:
+        lines.insert(0, f"今回は保存していません（自動保存は{hold_until}から）")
     lines.append(
         f"■ {label}: {len(o.entries)}件（{KIND_LABEL[KIND_SHA]} {total[KIND_SHA]} / "
         f"{KIND_LABEL[KIND_NICHI]} {total[KIND_NICHI]} / {KIND_LABEL[KIND_OFF]} {total[KIND_OFF]}）"
@@ -266,9 +270,26 @@ def verify_grid(
     return ok, len(detail), detail
 
 
-def run(year: int, month: int, dry_run: bool, send: bool) -> int:
+def should_hold_save(scfg: dict, today: date) -> str | None:
+    # 自動保存の開始日より前なら、その日付文字列を返す（保存しない）
+    start = scfg.get("auto_save_from")
+    if start and today < datetime.strptime(str(start), "%Y-%m-%d").date():
+        return str(start)
+    return None
+
+
+def run(
+    year: int,
+    month: int,
+    dry_run: bool,
+    send: bool,
+    today: date | None = None,
+) -> int:
     cfg = common.load_config()
     scfg = cfg["shift"]
+    hold_until = None if dry_run else should_hold_save(scfg, today or date.today())
+    if hold_until:
+        logger.info("自動保存は%sから。今回は保存せず照合で止める", hold_until)
     out = Outcome()
     title = sheet.sheet_title(year, month)
     try:
@@ -293,10 +314,11 @@ def run(year: int, month: int, dry_run: bool, send: bool) -> int:
     logger.info("登録予定=%d件 通知のみ理由=%d件", len(out.entries), len(out.issues))
 
     # 入力できる材料がある場合のみ画面を操作する（dry-run は理由があっても入力・照合まで試す）
-    if (out.entries or dry_run) and not out.failures:
-        _drive_ui(year, month, dry_run, scfg, parsed, out)
+    ui_dry = dry_run or bool(hold_until)
+    if (out.entries or ui_dry) and not out.failures:
+        _drive_ui(year, month, ui_dry, scfg, parsed, out)
 
-    msg = build_message(year, month, out, dry_run)
+    msg = build_message(year, month, out, dry_run, hold_until)
     sent = notify.send(msg, dry_run=not send)
     if not sent:
         return 4
@@ -451,7 +473,10 @@ def main() -> int:
             else date.today()
         )
         year, month = next_month(today)
-    return run(year, month, args.dry_run, args.send)
+    run_day = (
+        datetime.strptime(args.today, "%Y-%m-%d").date() if args.today else None
+    )
+    return run(year, month, args.dry_run, args.send, run_day)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@ punch:
 
 # ジョブA: シフト登録
 shift:
+  # この日より前の実行は本番モードでも保存せず通知のみ
+  auto_save_from: "2027-01-31"
   sheet_id: 1vKqx9_Nor5PclfZUIL-NXrz8qU0xan47O-B2vsycW9Q
   date_row: 2
   weekday_row: 3

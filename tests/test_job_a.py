@@ -108,3 +108,52 @@ def test_build_message():
     msg = build_message(2027, 1, o, True)
     assert "登録予定: 2件" in msg and "志賀: ■社 1 / ◎日 0 / 公休 1" in msg
     assert "一致155マス / 不一致0マス" in msg and "上書き" in msg and "dry-run" in msg
+
+
+def test_should_hold_save():
+    from job_a import should_hold_save
+
+    cfg = {"auto_save_from": "2027-01-31"}
+    assert should_hold_save(cfg, date(2026, 12, 31)) == "2027-01-31"
+    assert should_hold_save(cfg, date(2027, 1, 30)) == "2027-01-31"
+    assert should_hold_save(cfg, date(2027, 1, 31)) is None
+    assert should_hold_save({}, date(2026, 12, 31)) is None
+
+
+def test_build_message_hold():
+    msg = build_message(2027, 1, Outcome(), False, "2027-01-31")
+    assert msg.splitlines()[0] == "今回は保存していません（自動保存は2027-01-31から）"
+    assert "dry-run" not in msg
+
+
+def _run_with_mocks(monkeypatch, dry_run, today):
+    import job_a
+
+    calls = {}
+    monkeypatch.setattr(
+        job_a.common, "load_config",
+        lambda: {"shift": {**CFG, "sheet_id": "x", "auto_save_from": "2027-01-31"}},
+    )
+    monkeypatch.setattr(job_a.sheet, "fetch_values", lambda *a, **k: None)
+    monkeypatch.setattr(
+        job_a, "_drive_ui", lambda y, m, dry, *a: calls.__setitem__("dry", dry)
+    )
+    sent = {}
+    monkeypatch.setattr(
+        job_a.notify, "send", lambda msg, dry_run: sent.update(msg=msg) or True
+    )
+    job_a.run(2027, 1, dry_run, True, today)
+    return calls, sent
+
+
+def test_run_before_auto_save_never_saves(monkeypatch):
+    # 本番モードでも開始日前は dry 扱いで画面操作し、通知に保存していない旨が入る
+    calls, sent = _run_with_mocks(monkeypatch, False, date(2026, 12, 31))
+    assert calls["dry"] is True
+    assert sent["msg"].startswith("今回は保存していません")
+
+
+def test_run_on_auto_save_date_is_live(monkeypatch):
+    calls, sent = _run_with_mocks(monkeypatch, False, date(2027, 1, 31))
+    assert calls == {} or calls["dry"] is False
+    assert "今回は保存していません" not in sent["msg"]
