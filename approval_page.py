@@ -153,7 +153,7 @@ def find_approve_button(page: Page, request_id: str):
     logger.info("行内のボタン候補 request=%s: %s", request_id, info)
     if info is None:
         return None
-    loc = page.locator(f'{TABLE} [id="approve_{request_id}"], {TABLE} [name="approve_{request_id}"]')
+    loc = page.locator(f'{TABLE} [id="approve_{request_id}-request_timerecord"]')
     if loc.count() != 1:
         logger.error("approve_%s を1つに特定できない(count=%d)。押さずに中止", request_id, loc.count())
         return None

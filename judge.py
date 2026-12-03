@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ TIMEOUT_SEC = 300
 LIMIT_WORDS = ("usage limit", "rate limit", "limit reached", "上限")
 VERDICTS = ("approve", "hold")
 BATCH_SIZE = 15
+RETRY_WAIT_SEC = 10  # claude起動のFileNotFoundError時（自動更新中）の待ち
 
 
 class JudgeError(Exception):
@@ -96,12 +98,21 @@ def _judge_batch(payload: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         "--model", "sonnet",
         "標準入力のJSONを判定し、指定形式のJSON配列だけを返してください。",
     ]
-    try:
-        proc = subprocess.run(
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
             cmd,
             input=json.dumps(payload, ensure_ascii=False),
             capture_output=True, text=True, timeout=TIMEOUT_SEC, env=_env(), cwd="/tmp",
         )
+
+    try:
+        try:
+            proc = run()
+        except FileNotFoundError:
+            # Claude Codeの自動更新と重なると一瞬バイナリが無くなるため、1回だけやり直す
+            logger.warning("claudeが見つからない。%d秒後に1回だけやり直す", RETRY_WAIT_SEC)
+            time.sleep(RETRY_WAIT_SEC)
+            proc = run()
     except (subprocess.TimeoutExpired, OSError) as e:
         raise JudgeError(f"claude -p の実行失敗: {type(e).__name__}") from e
     raw = (proc.stdout or "") + (proc.stderr or "")

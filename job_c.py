@@ -226,14 +226,60 @@ def run(dry_run: bool, max_pending: int | None = None, dump_path: str = "") -> i
     return 0 if sent else 4
 
 
-def approve_one(request_id: str, max_pending: int | None = None) -> int:
+def approve_in_session(page, request_id: str, rules: ApprovalRules, now: datetime, shot: str) -> tuple[str, str]:
+    """ログイン済みのpageで1件承認する。戻り値は (status, 理由)。
+    status: done=承認して移動を確認 / skipped=すでに承認待ちにない(他者待ち・確定済み) / failed=確認失敗(押していない or 移動未確認)。
+    """
+    import job_b
+
+    job_b.dismiss_welcome_modal(page)
+    ap.open_approval(page)
+    if not ap.apply_filter(page):
+        return "failed", "絞り込みを確認できない"
+    pending = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
+    target = next((r for r in pending if r.request_id == request_id), None)
+    if target is None:
+        where = ap.locate_request(page, request_id)
+        if where in ("others", "finished"):
+            return "skipped", f"すでに承認待ちにない({where})"
+        return "failed", "私の承認待ちにない"
+    if rules.section_label not in target.emp_section:
+        return "failed", "Reset巻の申請ではない"
+    if not ap.filter_effective(page):
+        return "failed", "絞り込み状態が変わった"
+    list_url = admin_timecard.daily_list_url(page)
+    ap.switch_tab(page, ap.TAB_PENDING)
+    contexts, _ = collect_contexts(page, list_url, [target])
+    machine = check_request(target, pending, contexts.get(request_id, DayContext()), rules, now)
+    if machine:
+        return "failed", f"機械チェックに該当: {machine}"
+    # collect_contexts が画面遷移するため、承認待ち一覧に戻って押す
+    ap.open_approval(page)
+    if not ap.apply_filter(page):
+        return "failed", "絞り込みを確認できない(再表示)"
+    ap.read_stamp_requests(page)  # 打刻申請ブロックを展開する
+    res = ap.click_approve_one(page, request_id, shot)
+    logger.info("承認ボタン1回押下の結果: %s", res)
+    if res["clicked"] != "yes":
+        return "failed", "承認ボタンを特定できず押していない"
+    if res["dialog"] or res["modal_text"]:
+        return "failed", "確認ダイアログが出た(キャンセル済み・未承認)"
+    ap.open_approval(page)
+    ap.apply_filter(page)
+    where = ap.locate_request(page, request_id)
+    logger.info("押下後の所在: %s", where)
+    if where in ("others", "finished"):
+        return "done", where
+    return "failed", f"押下後も移動を確認できない({where})"
+
+
+def approve_one(request_id: str) -> int:
     """指定した1件だけ承認ボタンを押し、画面と移動先を確認して止まる（本番承認の動作確認用）。
 
     機械チェックだけは再実行して、問題のある申請は押さない。Claude判定は行わないので、
     押す前に dry-run の結果で「承認予定」だったIDを指定すること。
     """
-    cfg = common.load_config()
-    rules = ApprovalRules.from_config(cfg)
+    rules = ApprovalRules.from_config(common.load_config())
     now = datetime.now()
     shot = str(common.BASE_DIR / "screenshots" / f"{now:%Y%m%d_%H%M%S}_approve_{request_id}")
     with sync_playwright() as p:
@@ -243,45 +289,87 @@ def approve_one(request_id: str, max_pending: int | None = None) -> int:
             if not login.login(page, "admin"):
                 logger.error("ログイン失敗。押しません")
                 return 3
-            import job_b
-
-            job_b.dismiss_welcome_modal(page)
-            ap.open_approval(page)
-            if not ap.apply_filter(page):
-                logger.error("絞り込みを確認できない。押しません")
-                return 3
-            pending = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
-            target = next((r for r in pending if r.request_id == request_id), None)
-            if target is None or rules.section_label not in target.emp_section:
-                logger.error("申請ID %s は私の承認待ち(Reset巻)にない。押しません", request_id)
-                return 3
-            finished_page_state = ap.filter_effective(page)
-            if not finished_page_state:
-                return 3
-            list_url = admin_timecard.daily_list_url(page)
-            ap.switch_tab(page, ap.TAB_PENDING)
-            contexts, _ = collect_contexts(page, list_url, [target])
-            machine = check_request(target, pending, contexts.get(request_id, DayContext()), rules, now)
-            if machine:
-                logger.error("機械チェックに該当: %s。押しません", machine)
-                return 3
-            # collect_contexts が画面遷移するため、承認待ち一覧に戻って押す
-            ap.open_approval(page)
-            if not ap.apply_filter(page):
-                return 3
-            ap.read_stamp_requests(page)  # 打刻申請ブロックを展開する
-            res = ap.click_approve_one(page, request_id, shot)
-            logger.info("承認ボタン1回押下の結果: %s", res)
-            if res["clicked"] != "yes":
-                return 3
-            ap.open_approval(page)
-            ap.apply_filter(page)
-            where = ap.locate_request(page, request_id)
-            moved = where in ("others", "finished")
-            logger.info("押下後の所在: %s（移動確認=%s）。ここで停止します", where, moved)
-            return 0 if moved else 3
+            status, reason = approve_in_session(page, request_id, rules, now, shot)
+            logger.info("結果: %s %s。ここで停止します", status, reason)
+            return 0 if status in ("done", "skipped") else 3
         finally:
             browser.close()
+
+
+@dataclass
+class BatchResult:
+    done: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    stopped_id: str = ""
+    reason: str = ""  # 空なら最後まで完了
+
+
+def load_ids(path: str) -> list[str]:
+    """{"ids": [...]} または配列のJSONを読む。数字以外・重複があれば ValueError。"""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    ids = data.get("ids") if isinstance(data, dict) else data
+    if not isinstance(ids, list) or not ids:
+        raise ValueError("idsが空か形式が不正")
+    ids = [str(i) for i in ids]
+    if any(not i.isdigit() for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("idsに数字以外または重複がある")
+    return ids
+
+
+def process_ids(ids: list[str], approve_fn) -> BatchResult:
+    """IDを1件ずつ処理する。1件でも failed / 例外ならそこで全体を止める。"""
+    res = BatchResult()
+    for rid in ids:
+        try:
+            status, reason = approve_fn(rid)
+        except Exception as e:  # 想定外の画面状態でも次の承認に進まない
+            logger.exception("承認処理で例外 request=%s", rid)
+            status, reason = "failed", f"例外: {type(e).__name__}"
+        if status == "done":
+            res.done.append(rid)
+        elif status == "skipped":
+            res.skipped.append(rid)
+        else:
+            res.stopped_id, res.reason = rid, reason
+            break
+    return res
+
+
+def build_batch_notice(res: BatchResult, total: int) -> str:
+    head = "[ToT自動化] 申請の一括承認 " + ("中断" if res.reason else "完了")
+    lines = [head, f"承認 {len(res.done)}件 / すでに承認待ちにない {len(res.skipped)}件 / 全{total}件"]
+    if res.reason:
+        remain = total - len(res.done) - len(res.skipped)
+        lines.append(f"停止理由: {res.reason}（申請ID {res.stopped_id}。残り{remain}件は未処理）")
+    return "\n".join(lines)
+
+
+def approve_ids_file(path: str, send: bool) -> int:
+    ids = load_ids(path)
+    rules = ApprovalRules.from_config(common.load_config())
+    now = datetime.now()
+    res = BatchResult()
+    with sync_playwright() as p:
+        browser = login.launch(p)
+        page = browser.new_page(viewport={"width": 1500, "height": 1600})
+        try:
+            if not login.login(page, "admin"):
+                res.reason = "ログイン失敗"
+            else:
+                def fn(rid: str) -> tuple[str, str]:
+                    shot = str(common.BASE_DIR / "screenshots" / f"{datetime.now():%Y%m%d_%H%M%S}_approve_{rid}")
+                    return approve_in_session(page, rid, rules, now, shot)
+
+                res = process_ids(ids, fn)
+        finally:
+            browser.close()
+    text = build_batch_notice(res, len(ids))
+    logger.info("一括承認の結果: 承認=%d 対象外=%d 停止=%s 理由=%s", len(res.done), len(res.skipped), res.stopped_id, res.reason)
+    sent = notify.send(text, dry_run=not send)
+    if res.reason:
+        return 3
+    return 0 if sent else 4
 
 
 def main() -> int:
@@ -290,13 +378,16 @@ def main() -> int:
     parser.add_argument("--max-pending", type=int, default=None, help="承認待ち件数の上限を手動実行時のみ上書き")
     parser.add_argument("--dump-json", default="", help="判定結果をJSONで書き出すパス")
     parser.add_argument("--approve-one", default="", metavar="申請ID", help="1件だけ承認ボタンを押して画面を確認し、止まる")
+    parser.add_argument("--approve-ids-file", default="", metavar="JSON", help='{"ids": [...]} のIDを1件ずつ承認する。1件でも確認に失敗したら全体を止める')
     parser.add_argument("--send", action="store_true", help="通知を実送信する（未指定はログ出力のみ）")
     args = parser.parse_args()
     common.setup_logging("job_c")
     common.load_env()
     try:
         if args.approve_one:
-            return approve_one(args.approve_one, args.max_pending)
+            return approve_one(args.approve_one)
+        if args.approve_ids_file:
+            return approve_ids_file(args.approve_ids_file, args.send)
         return run(args.dry_run or not args.send, args.max_pending, args.dump_json)
     except Exception:
         logger.exception("ジョブC失敗")
