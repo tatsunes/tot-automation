@@ -1,7 +1,9 @@
 #!/bin/bash
 # 使い方: run.sh <python-script> [args...]  (例: run.sh login.py --role admin --dry-run)
 #         run.sh weekly [--dry-run]  週次ジョブ（ジョブB→ジョブC。--dry-run なしは本番送信）
-#         run.sh shift [--dry-run] [--month YYYY-MM]  月次シフト登録（ジョブA。--dry-run なしは本番保存・通知送信）
+#         run.sh shift [--dry-run] [--month YYYY-MM]  月次シフト登録の提案（ジョブA。保存はせず、確認ボタンを通知送信）
+#         run.sh shift --propose --month YYYY-MM  同上（月末を待たず手動で提案を出す）
+#         run.sh shift --month YYYY-MM --proposal <トークン>  ボタン承認後の転記・保存（受け口サーバーが起動）
 set -u
 cd "$(dirname "$0")" || exit 1
 export TZ=Asia/Tokyo

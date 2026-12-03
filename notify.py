@@ -57,6 +57,47 @@ def send(text: str, dry_run: bool = False) -> bool:
         return False
 
 
+def _post(content: dict, user_id: str) -> None:
+    env = dotenv_values(LW_ENV_FILE)
+    token = _get_token(env)
+    url = f"{API_BASE_URL}/bots/{env['LW_BOT_ID']}/users/{user_id}/messages"
+    res = requests.post(
+        url,
+        data=json.dumps({"content": content}, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        timeout=TIMEOUT_SEC,
+    )
+    res.raise_for_status()
+
+
+def build_button_content(text: str, buttons: list[tuple[str, str]]) -> dict:
+    # button_template ではpostbackアクションが使えないため、messageアクション+postbackプロパティで送る
+    # （label最大20字・postback最大1000字・ボタン最大10個。押すとlabelがトークに発言される）
+    return {
+        "type": "button_template",
+        "contentText": text,
+        "actions": [
+            {"type": "message", "label": label[:20], "postback": postback}
+            for label, postback in buttons
+        ],
+    }
+
+
+def send_buttons(text: str, buttons: list[tuple[str, str]], dry_run: bool = False) -> bool:
+    user_id = common.load_config()["notify"]["user_id"]
+    content = build_button_content(text, buttons)
+    if dry_run:
+        logger.info("[dry-run] 送信先userId=%s ボタン付き本文:\n%s\nボタン=%s", user_id, text, [b[0] for b in buttons])
+        return True
+    try:
+        _post(content, user_id)
+        logger.info("ボタン付き通知送信成功")
+        return True
+    except Exception:
+        logger.exception("ボタン付き通知送信失敗")
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true")

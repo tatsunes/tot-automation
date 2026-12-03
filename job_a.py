@@ -11,6 +11,7 @@ import common
 import jpholiday
 import login
 import notify
+import proposals
 import sheet
 from job_b import dismiss_welcome_modal
 from playwright.sync_api import Page, sync_playwright
@@ -110,9 +111,7 @@ def summarize(entries: list[Entry]) -> dict[str, dict[str, int]]:
     return out
 
 
-def build_message(
-    year: int, month: int, o: Outcome, dry_run: bool, hold_until: str | None = None
-) -> str:
+def build_message(year: int, month: int, o: Outcome, dry_run: bool, proposing: bool = False) -> str:
     tag = "（dry-run: 保存していません）" if dry_run else ""
     lines = [
         f"[ToTシフト登録]{tag}",
@@ -120,8 +119,6 @@ def build_message(
     ]
     total = {k: sum(1 for e in o.entries if e.kind == k) for k in KIND_LABEL}
     label = "登録予定" if dry_run or not o.saved else "登録"
-    if hold_until and not dry_run:
-        lines.insert(0, f"今回は保存していません（自動保存は{hold_until}から）")
     lines.append(
         f"■ {label}: {len(o.entries)}件（{KIND_LABEL[KIND_SHA]} {total[KIND_SHA]} / "
         f"{KIND_LABEL[KIND_NICHI]} {total[KIND_NICHI]} / {KIND_LABEL[KIND_OFF]} {total[KIND_OFF]}）"
@@ -142,7 +139,9 @@ def build_message(
         lines.append(f"■ 保存せず通知のみ（要確認）: {len(o.issues)}件")
         lines += [f"・{i}" for i in o.issues]
     elif dry_run:
-        lines.append("■ 通知のみにする条件: なし（本番なら自動保存します）")
+        lines.append("■ 通知のみにする条件: なし（本番なら確認ボタンを送ります）")
+    if proposing:
+        lines.append("■ まだ保存していません。下のボタンで転記を実行できます")
     if o.failures:
         lines.append(f"■ 失敗: {len(o.failures)}件")
         lines += [f"・{f}" for f in o.failures]
@@ -270,26 +269,7 @@ def verify_grid(
     return ok, len(detail), detail
 
 
-def should_hold_save(scfg: dict, today: date) -> str | None:
-    # 自動保存の開始日より前なら、その日付文字列を返す（保存しない）
-    start = scfg.get("auto_save_from")
-    if start and today < datetime.strptime(str(start), "%Y-%m-%d").date():
-        return str(start)
-    return None
-
-
-def run(
-    year: int,
-    month: int,
-    dry_run: bool,
-    send: bool,
-    today: date | None = None,
-) -> int:
-    cfg = common.load_config()
-    scfg = cfg["shift"]
-    hold_until = None if dry_run else should_hold_save(scfg, today or date.today())
-    if hold_until:
-        logger.info("自動保存は%sから。今回は保存せず照合で止める", hold_until)
+def _collect(year: int, month: int, scfg: dict) -> tuple[Outcome, sheet.ParsedShift]:
     out = Outcome()
     title = sheet.sheet_title(year, month)
     try:
@@ -305,21 +285,57 @@ def run(
     else:
         parsed = sheet.parse_shift(values, year, month, scfg)
         out.issues += parsed.issues
-        logger.info(
-            "シフト表読み取り: %d人 記号=%s",
-            len(parsed.symbols),
-            _symbol_counts(parsed),
-        )
+        logger.info("シフト表読み取り: %d人 記号=%s", len(parsed.symbols), _symbol_counts(parsed))
     out.entries = build_plan(parsed, year, month, scfg)
     logger.info("登録予定=%d件 通知のみ理由=%d件", len(out.entries), len(out.issues))
+    return out, parsed
 
-    # 入力できる材料がある場合のみ画面を操作する（dry-run は理由があっても入力・照合まで試す）
-    ui_dry = dry_run or bool(hold_until)
-    if (out.entries or ui_dry) and not out.failures:
-        _drive_ui(year, month, ui_dry, scfg, parsed, out)
 
-    msg = build_message(year, month, out, dry_run, hold_until)
-    sent = notify.send(msg, dry_run=not send)
+def run(
+    year: int,
+    month: int,
+    dry_run: bool,
+    send: bool,
+    today: date | None = None,
+    proposal: str | None = None,
+) -> int:
+    # 通常実行（月末cron・--propose）は保存せず、確認ボタンを送る。保存は --proposal 指定時のみ
+    cfg = common.load_config()
+    scfg = cfg["shift"]
+    out, parsed = _collect(year, month, scfg)
+    prefix = ""
+    execute = False
+    if proposal and not dry_run:
+        saved = proposals.load(proposal)
+        if not saved or (saved["year"], saved["month"]) != (year, month):
+            logger.error("提案が見つからない/対象月が違う")
+            notify.send("[ToTシフト登録] 提案が見つからないため転記しませんでした。新しい提案を出してください", dry_run=not send)
+            return 4
+        if proposals.plan_hash(proposals.entries_to_plan(out.entries)) == saved["hash"]:
+            execute = True
+        else:
+            logger.warning("提案時とシフト表の内容が違うため保存しない")
+            prefix = "シフト表が変わったので、新しい内容で確認してください\n\n"
+
+    # 入力できる材料がある場合のみ画面を操作する（dry-run・提案は理由があっても入力・照合まで試す）
+    if (out.entries or not execute) and not out.failures:
+        _drive_ui(year, month, not execute, scfg, parsed, out)
+
+    if execute:
+        msg = build_message(year, month, out, False)
+        return 4 if not notify.send(msg, dry_run=not send) else (3 if out.failures else 0)
+
+    can_propose = bool(out.entries) and not out.issues and not out.failures and out.matched is not None
+    msg = prefix + build_message(year, month, out, dry_run, proposing=can_propose and not dry_run)
+    if can_propose and not dry_run:
+        token = proposals.create(year, month, out.entries) if send else "dry-run-token"
+        sent = notify.send_buttons(
+            msg,
+            [("転記入力する", f"tot:ok:{token}"), ("やめる", f"tot:no:{token}")],
+            dry_run=not send,
+        )
+    else:
+        sent = notify.send(msg, dry_run=not send)
     if not sent:
         return 4
     return 3 if out.failures else 0
@@ -454,11 +470,19 @@ def main() -> int:
     ap.add_argument(
         "--send", action="store_true", help="通知を実送信する（未指定はログ出力のみ）"
     )
+    ap.add_argument("--propose", action="store_true", help="確認ボタン付きの提案を出す（通常実行と同じ）")
+    ap.add_argument("--proposal", help="ボタンで承認された提案トークン（一致時のみ保存）")
     ap.add_argument("--month", help="YYYY-MM（未指定は実行日の翌月）")
     ap.add_argument("--today", help="YYYY-MM-DD（検証用）")
     args = ap.parse_args()
     common.setup_logging("job_a")
     common.load_env()
+    if args.proposal and not args.month:
+        saved = proposals.load(args.proposal)
+        if not saved:
+            logger.error("提案が見つからない")
+            return 4
+        args.month = f"{saved['year']}-{saved['month']:02d}"
     if args.month:
         try:
             dt = datetime.strptime(args.month, "%Y-%m")
@@ -476,7 +500,7 @@ def main() -> int:
     run_day = (
         datetime.strptime(args.today, "%Y-%m-%d").date() if args.today else None
     )
-    return run(year, month, args.dry_run, args.send, run_day)
+    return run(year, month, args.dry_run, args.send, run_day, args.proposal)
 
 
 if __name__ == "__main__":

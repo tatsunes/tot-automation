@@ -110,50 +110,43 @@ def test_build_message():
     assert "一致155マス / 不一致0マス" in msg and "上書き" in msg and "dry-run" in msg
 
 
-def test_should_hold_save():
-    from job_a import should_hold_save
-
-    cfg = {"auto_save_from": "2027-01-31"}
-    assert should_hold_save(cfg, date(2026, 12, 31)) == "2027-01-31"
-    assert should_hold_save(cfg, date(2027, 1, 30)) == "2027-01-31"
-    assert should_hold_save(cfg, date(2027, 1, 31)) is None
-    assert should_hold_save({}, date(2026, 12, 31)) is None
-
-
-def test_build_message_hold():
-    msg = build_message(2027, 1, Outcome(), False, "2027-01-31")
-    assert msg.splitlines()[0] == "今回は保存していません（自動保存は2027-01-31から）"
-    assert "dry-run" not in msg
-
-
-def _run_with_mocks(monkeypatch, dry_run, today):
+def test_run_never_saves_and_sends_buttons(monkeypatch, tmp_path):
+    # 通常実行は常に画面確認のみ（ui_dry=True）。問題なしならボタン付き提案を送る
     import job_a
+    import proposals
 
+    monkeypatch.setattr(proposals, "PROPOSAL_DIR", tmp_path)
+    monkeypatch.setattr(job_a.common, "load_config", lambda: {"shift": {**CFG, "sheet_id": "x"}})
+    cells = ["〇"] * 31
+    monkeypatch.setattr(job_a.sheet, "fetch_values", lambda *a, **k: make_values({5: ["志賀", *cells]}))
     calls = {}
-    monkeypatch.setattr(
-        job_a.common, "load_config",
-        lambda: {"shift": {**CFG, "sheet_id": "x", "auto_save_from": "2027-01-31"}},
-    )
-    monkeypatch.setattr(job_a.sheet, "fetch_values", lambda *a, **k: None)
-    monkeypatch.setattr(
-        job_a, "_drive_ui", lambda y, m, dry, *a: calls.__setitem__("dry", dry)
-    )
+
+    def fake_ui(y, m, dry, scfg, parsed, out):
+        calls["dry"] = dry
+        out.matched, out.mismatched = 10, 0
+
+    monkeypatch.setattr(job_a, "_drive_ui", fake_ui)
     sent = {}
-    monkeypatch.setattr(
-        job_a.notify, "send", lambda msg, dry_run: sent.update(msg=msg) or True
-    )
-    job_a.run(2027, 1, dry_run, True, today)
-    return calls, sent
+    monkeypatch.setattr(job_a.notify, "send_buttons", lambda t, b, dry_run: sent.update(text=t, buttons=b) or True)
+    monkeypatch.setattr(job_a.notify, "send", lambda *a, **k: sent.update(plain=True) or True)
+    assert job_a.run(2027, 1, False, True) == 0
+    assert calls["dry"] is True and "plain" not in sent
+    assert [b[0] for b in sent["buttons"]] == ["転記入力する", "やめる"]
+    token = sent["buttons"][0][1].split(":")[2]
+    assert proposals.load(token)["used"] is False
 
 
-def test_run_before_auto_save_never_saves(monkeypatch):
-    # 本番モードでも開始日前は dry 扱いで画面操作し、通知に保存していない旨が入る
-    calls, sent = _run_with_mocks(monkeypatch, False, date(2026, 12, 31))
-    assert calls["dry"] is True
-    assert sent["msg"].startswith("今回は保存していません")
+def test_run_with_issues_sends_text_only(monkeypatch, tmp_path):
+    import job_a
+    import proposals
 
-
-def test_run_on_auto_save_date_is_live(monkeypatch):
-    calls, sent = _run_with_mocks(monkeypatch, False, date(2027, 1, 31))
-    assert calls == {} or calls["dry"] is False
-    assert "今回は保存していません" not in sent["msg"]
+    monkeypatch.setattr(proposals, "PROPOSAL_DIR", tmp_path)
+    monkeypatch.setattr(job_a.common, "load_config", lambda: {"shift": {**CFG, "sheet_id": "x"}})
+    monkeypatch.setattr(job_a.sheet, "fetch_values", lambda *a, **k: None)
+    monkeypatch.setattr(job_a, "_drive_ui", lambda *a: None)
+    sent = {}
+    monkeypatch.setattr(job_a.notify, "send_buttons", lambda *a, **k: sent.update(buttons=1) or True)
+    monkeypatch.setattr(job_a.notify, "send", lambda msg, dry_run: sent.update(msg=msg) or True)
+    job_a.run(2027, 1, False, True)
+    assert "buttons" not in sent and "保存せず通知のみ" in sent["msg"]
+    assert list(tmp_path.iterdir()) == []
