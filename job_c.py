@@ -10,6 +10,7 @@ from datetime import datetime, time
 from typing import Any
 
 import admin_timecard
+import approved_state
 import approval_page as ap
 import common
 import judge
@@ -226,13 +227,27 @@ def run(dry_run: bool, max_pending: int | None = None, dump_path: str = "") -> i
     return 0 if sent else 4
 
 
+def classify_absent(
+    request_id: str, approved: dict[str, str], settled_ids: set[str] | None, page=None
+) -> tuple[str, str]:
+    """私の承認待ちにないIDの扱い。押さないので止めない。記録→読み取り済み一覧→(一覧がなければ画面)の順に探す。"""
+    if request_id in approved:
+        return "skipped", "承認済み(approved.json)"
+    if settled_ids is not None:
+        if request_id in settled_ids:
+            return "skipped", "承認済み(他者の承認待ち・確定済み)"
+    elif page is not None and ap.locate_request(page, request_id) in ("others", "finished"):
+        return "skipped", "承認済み(画面)"
+    return "unknown", "所在不明"
+
+
 def approve_in_session(
     page, request_id: str, rules: ApprovalRules, now: datetime, shot: str, settled: list[StampRequest] | None = None
 ) -> tuple[str, str]:
     """ログイン済みのpageで1件承認する。戻り値は (status, 理由)。
     settled: 他者の承認待ち・確定済みの申請（機械チェックの相方・重複確認用）。Noneなら読む。
     一括処理では呼び出し側が同じリストを使い回し、承認できた申請はここに足される。
-    status: done=承認して移動を確認 / skipped=すでに承認待ちにない(他者待ち・確定済み) / failed=確認失敗(押していない or 移動未確認)。
+    status: done=承認して移動を確認 / skipped=承認済み / unknown=所在不明(押さない・止めない) / failed=押す処理に関わる失敗。
     """
     import job_b
 
@@ -243,10 +258,7 @@ def approve_in_session(
     pending = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
     target = next((r for r in pending if r.request_id == request_id), None)
     if target is None:
-        where = ap.locate_request(page, request_id)
-        if where in ("others", "finished"):
-            return "skipped", f"すでに承認待ちにない({where})"
-        return "failed", "私の承認待ちにない"
+        return classify_absent(request_id, approved_state.load(), {r.request_id for r in settled} if settled is not None else None, page)
     if rules.section_label not in target.emp_section:
         return "failed", "Reset巻の申請ではない"
     if not ap.filter_effective(page):
@@ -269,6 +281,7 @@ def approve_in_session(
         return "failed", "承認ボタンを特定できず押していない"
     if res["dialog"] or res["modal_text"]:
         return "failed", "確認ダイアログが出た(キャンセル済み・未承認)"
+    approved_state.record(request_id)  # 押した時点で記録（再実行で二重に押さない・所在確認の根拠にする）
     ap.open_approval(page)
     ap.apply_filter(page)
     where = ap.locate_request(page, request_id)
@@ -306,6 +319,7 @@ def approve_one(request_id: str) -> int:
 class BatchResult:
     done: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    unknown: list[str] = field(default_factory=list)
     stopped_id: str = ""
     reason: str = ""  # 空なら最後まで完了
 
@@ -336,6 +350,8 @@ def process_ids(ids: list[str], approve_fn) -> BatchResult:
             res.done.append(rid)
         elif status == "skipped":
             res.skipped.append(rid)
+        elif status == "unknown":
+            res.unknown.append(rid)
         else:
             res.stopped_id, res.reason = rid, reason
             break
@@ -344,11 +360,27 @@ def process_ids(ids: list[str], approve_fn) -> BatchResult:
 
 def build_batch_notice(res: BatchResult, total: int) -> str:
     head = "[ToT自動化] 申請の一括承認 " + ("中断" if res.reason else "完了")
-    lines = [head, f"承認 {len(res.done)}件 / すでに承認待ちにない {len(res.skipped)}件 / 全{total}件"]
+    lines = [head, f"承認 {len(res.done)}件 / 承認済み {len(res.skipped)}件 / 所在不明 {len(res.unknown)}件 / 全{total}件"]
+    if res.unknown:
+        lines.append("所在不明ID: " + ",".join(res.unknown))
     if res.reason:
-        remain = total - len(res.done) - len(res.skipped)
+        remain = total - len(res.done) - len(res.skipped) - len(res.unknown)
         lines.append(f"停止理由: {res.reason}（申請ID {res.stopped_id}。残り{remain}件は未処理）")
     return "\n".join(lines)
+
+
+def partition_ids(
+    ids: list[str], pending_ids: set[str], approved: dict[str, str], settled_ids: set[str]
+) -> tuple[list[str], list[str], list[str]]:
+    """リストのIDを (承認対象=今の私の承認待ちにある, 承認済み, 所在不明) に分ける。承認対象だけが押す対象になる。"""
+    todo = [i for i in ids if i in pending_ids]
+    skipped: list[str] = []
+    unknown: list[str] = []
+    for i in ids:
+        if i in pending_ids:
+            continue
+        (skipped if classify_absent(i, approved, settled_ids)[0] == "skipped" else unknown).append(i)
+    return todo, skipped, unknown
 
 
 def approve_ids_file(path: str, send: bool) -> int:
@@ -379,11 +411,22 @@ def approve_ids_file(path: str, send: bool) -> int:
                     return approve_in_session(page, rid, rules, now, shot, settled)
 
                 if not res.reason:
-                    res = process_ids(ids, fn)
+                    ap.open_approval(page)
+                    if not ap.apply_filter(page):
+                        res.reason = "絞り込みを確認できない(承認待ちの読み取り)"
+                    else:
+                        pend = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
+                        todo, skipped, unknown = partition_ids(
+                            ids, {r.request_id for r in pend}, approved_state.load(), {r.request_id for r in settled}
+                        )
+                        logger.info("承認対象=%d 承認済み=%d 所在不明=%d", len(todo), len(skipped), len(unknown))
+                        res = process_ids(todo, fn)
+                        res.skipped += skipped
+                        res.unknown += unknown
         finally:
             browser.close()
     text = build_batch_notice(res, len(ids))
-    logger.info("一括承認の結果: 承認=%d 対象外=%d 停止=%s 理由=%s", len(res.done), len(res.skipped), res.stopped_id, res.reason)
+    logger.info("一括承認の結果: 承認=%d 承認済み=%d 所在不明=%d 停止=%s 理由=%s", len(res.done), len(res.skipped), len(res.unknown), res.stopped_id, res.reason)
     sent = notify.send(text, dry_run=not send)
     if res.reason:
         return 3

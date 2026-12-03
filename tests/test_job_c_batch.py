@@ -50,3 +50,34 @@ def test_load_ids(tmp_path):
     p.write_text(json.dumps({"ids": []}))
     with pytest.raises(ValueError):
         job_c.load_ids(str(p))
+
+
+def test_partition_ids():
+    todo, skipped, unknown = job_c.partition_ids(
+        ["1", "2", "3", "4"], {"1"}, {"2": "t"}, {"3"}
+    )
+    assert todo == ["1"] and skipped == ["2", "3"] and unknown == ["4"]
+
+
+def test_unknown_does_not_stop():
+    res = job_c.process_ids(["1", "2", "3"], lambda r: ("unknown", "所在不明") if r == "2" else ("done", ""))
+    assert res.done == ["1", "3"] and res.unknown == ["2"] and not res.reason
+    assert "所在不明ID: 2" in job_c.build_batch_notice(res, 3)
+
+
+def test_classify_absent():
+    assert job_c.classify_absent("1", {"1": "t"}, set())[0] == "skipped"
+    assert job_c.classify_absent("1", {}, {"1"})[0] == "skipped"
+    assert job_c.classify_absent("1", {}, set())[0] == "unknown"
+
+
+def test_approved_state_record(tmp_path):
+    import approved_state
+
+    p = tmp_path / "state" / "approved.json"
+    assert approved_state.load(p) == {}
+    approved_state.record("9", p)
+    approved_state.record("8", p)
+    assert set(approved_state.load(p)) == {"8", "9"}
+    p.write_text("{broken")
+    assert approved_state.load(p) == {}
