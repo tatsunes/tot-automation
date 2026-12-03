@@ -135,7 +135,6 @@ def context_window(day: date, n: int = 3) -> list[date]:
     return [day + timedelta(days=i) for i in range(-n, n + 1)]
 
 
-TAB_OTHERS = "他者の承認待ち"
 ROW_INFO_JS = """(rid) => {
   const f = document.querySelector('#approve_flag_' + rid);
   const row = f ? f.closest('tr') : null;
@@ -186,26 +185,56 @@ def click_approve_one(page: Page, request_id: str, shot_prefix: str) -> dict[str
     return result
 
 
-def locate_request(page: Page, request_id: str) -> str:
-    """申請IDがどのタブにあるか確認する。pending / others / finished / none。"""
-    for key, tab in (("pending", TAB_PENDING), ("others", TAB_OTHERS), ("finished", TAB_FINISHED)):
-        if tab != TAB_PENDING:
-            page.locator(f"a:has-text('{tab}')").first.click()
-            page.wait_for_load_state("networkidle")
-        if page.locator(f"{TABLE} #approve_flag_{request_id}").count():
-            return key
-        if read_counts(page)[CATEGORIES[1]]:
-            if any(r.request_id == request_id for r in read_stamp_requests(page)):
-                return key
-    return "none"
+CHECKED_JS = "()=>[...document.querySelectorAll('input.approve_target:checked')].map(x=>x.id.replace('approve_flag_',''))"
+ALL_CHECKED_JS = "()=>[...document.querySelectorAll('input.checkbox_approve_all:checked')].length"
+APPROVE_WORDS = ("承認",)
+REJECT_WORDS = ("棄却", "却下", "差し戻し", "差戻")
 
 
-def read_settled_requests(page: Page) -> list[StampRequest]:
-    """「他者の承認待ち」「確定済み」の打刻申請を読む（Reset巻の絞り込みのまま）。承認済みの相方・重複の確認用。"""
-    out: list[StampRequest] = []
-    for tab in (TAB_OTHERS, TAB_FINISHED):
-        page.locator(f"a:has-text('{tab}')").first.click()
+def checked_ids(page: Page) -> list[str]:
+    return page.evaluate(CHECKED_JS)
+
+
+def set_checks(page: Page, ids: set[str]) -> None:
+    """全選択チェックは使わず、いったん全行のチェックを外してから対象IDの行だけ入れる（チェックは label[for] で操作）。"""
+    for rid in checked_ids(page):
+        page.locator(f'label[for="approve_flag_{rid}"]').first.click()
+    for rid in sorted(ids):
+        page.locator(f'label[for="approve_flag_{rid}"]').first.click()
+
+
+def dialog_decision(message: str) -> bool:
+    """確認ダイアログにOKしてよいか。「承認」を含み、棄却・却下・差し戻しを含まないときだけ True。"""
+    return any(w in message for w in APPROVE_WORDS) and not any(w in message for w in REJECT_WORDS)
+
+
+def click_bulk_approve(page: Page, shot_prefix: str) -> dict[str, object]:
+    """一括承認ボタン(approve_0-request_timerecord)を1回だけ押す。ダイアログは文言を記録し、条件を満たすときだけOK。"""
+    result: dict[str, object] = {"clicked": False, "dialogs": [], "accepted": [], "modal_text": ""}
+    btn = page.locator('[id="approve_0-request_timerecord"]:visible')
+    if btn.count() != 1:
+        logger.error("一括承認ボタンを1つに特定できない(count=%d)。押さない", btn.count())
+        return result
+    msgs: list[str] = result["dialogs"]  # type: ignore[assignment]
+    acc: list[bool] = result["accepted"]  # type: ignore[assignment]
+
+    def on_dialog(d) -> None:
+        msgs.append(f"{d.type}: {d.message}")
+        ok = dialog_decision(d.message)
+        acc.append(ok)
+        d.accept() if ok else d.dismiss()
+
+    page.on("dialog", on_dialog)
+    try:
+        page.screenshot(path=f"{shot_prefix}_before.png", full_page=True)
+        btn.first.click()
+        result["clicked"] = True
+        page.wait_for_timeout(3000)
         page.wait_for_load_state("networkidle")
-        if read_counts(page)[CATEGORIES[1]]:
-            out += read_stamp_requests(page)
-    return out
+        page.screenshot(path=f"{shot_prefix}_after.png", full_page=True)
+        modal = page.locator(".modal:visible, [role=dialog]:visible, .ui-dialog:visible")
+        if modal.count():
+            result["modal_text"] = re.sub(r"\s+", " ", modal.first.inner_text())[:300]
+    finally:
+        page.remove_listener("dialog", on_dialog)
+    return result
