@@ -4,9 +4,10 @@ import argparse
 import logging
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time
 from typing import Any
 
+import admin_timecard
 import approval_page as ap
 import common
 import judge
@@ -27,6 +28,13 @@ class Plan:
     fatal: str = ""  # 空でなければ1件も承認しない
 
 
+def _fmt_punch(t_in: time | None, t_out: time | None, rests: list[tuple[time | None, time | None]]) -> dict[str, Any]:
+    def f(t: time | None) -> str | None:
+        return t.strftime("%H:%M") if t else None
+
+    return {"in": f(t_in), "out": f(t_out), "rests": [[f(a), f(b)] for a, b in rests]}
+
+
 def to_payload(
     req: StampRequest, machine: list[str], ctx: DayContext, nearby: dict[str, str], others: list[StampRequest]
 ) -> dict[str, Any]:
@@ -44,12 +52,37 @@ def to_payload(
         "machine_reasons": machine,
         "schedule_on_day": ctx.schedule_text,
         "schedule_nearby": nearby,
+        "actual_on_day": _fmt_punch(ctx.punch_in, ctx.punch_out, ctx.rests) if ctx.punches_known else None,
+        "actual_nearby": {
+            d.isoformat(): _fmt_punch(p.punch_in, p.punch_out, p.rests)
+            for d, p in sorted(ctx.window.items()) if d != req.target_date
+        },
         "other_requests_same_person_day": [
             {"kind": o.kind, "time": o.req_dt.strftime("%H:%M") if o.req_dt else None, "status": o.status}
             for o in others
             if o.emp_code == req.emp_code and o.target_date == req.target_date and o.request_id != req.request_id
         ],
     }
+
+
+def collect_contexts(
+    page, list_url: str, reqs: list[StampRequest]
+) -> tuple[dict[str, DayContext], dict[str, dict[str, str]]]:
+    """従業員ごとに1回だけ個人タイムカードを開き、申請ごとに対象日±3日の実打刻を割り当てる。"""
+    by_emp: dict[str, list[StampRequest]] = {}
+    for r in reqs:
+        by_emp.setdefault(r.employee_id, []).append(r)
+    contexts: dict[str, DayContext] = {}
+    nearby: dict[str, dict[str, str]] = {}
+    for emp_id, rs in by_emp.items():
+        days = {d for r in rs for d in ap.context_window(r.target_date)}
+        punches = admin_timecard.read_employee_punches(page, list_url, emp_id, days) if emp_id else None
+        for r in rs:
+            ctx = admin_timecard.build_context(punches, r.target_date, ap.context_window(r.target_date))
+            contexts[r.request_id] = ctx
+            nearby[r.request_id] = {d.isoformat(): p.schedule_text for d, p in ctx.window.items() if d != r.target_date}
+            logger.info("実打刻 request=%s 取得=%s 窓内の日数=%d", r.request_id, ctx.punches_known, len(ctx.window))
+    return contexts, nearby
 
 
 def make_plan(
@@ -144,18 +177,13 @@ def run(dry_run: bool) -> int:
             if not ap.filter_effective(page):
                 notify.send("[ToT自動化] 申請承認: 絞り込み状態が変わったため、1件も承認しません", dry_run=dry_run)
                 return 1
-            base = page.url.split("?")[0]
             ap.switch_tab(page, ap.TAB_FINISHED)
             finished = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
             contexts: dict[str, DayContext] = {}
             nearby: dict[str, dict[str, str]] = {}
             if len(pending) <= rules.max_pending:
-                for r in pending:
-                    contexts[r.request_id] = ap.read_day_context(page, base, r.employee_id, r.target_date)
-                    nearby[r.request_id] = {
-                        d.isoformat(): ap.read_day_context(page, base, r.employee_id, d).schedule_text
-                        for d in ap.context_window(r.target_date) if d != r.target_date
-                    }
+                list_url = admin_timecard.daily_list_url(page)
+                contexts, nearby = collect_contexts(page, list_url, [r for r in pending if rules.section_label in r.emp_section])
         finally:
             browser.close()
     plan = make_plan(pending, finished, contexts, nearby, counts, rules, now)

@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta
 
 from playwright.sync_api import Page
 
-from approval_rules import DayContext, StampRequest, parse_kind
+from approval_rules import StampRequest, parse_kind
 
 logger = logging.getLogger(__name__)
 
@@ -129,31 +129,6 @@ def parse_row(r: dict) -> StampRequest:
         status=r["status"],
         employee_id=r["employee_id"],
     )
-
-
-def read_day_context(page: Page, base_url: str, employee_id: str, day: date) -> DayContext:
-    """管理者の日別ポップアップ（読み取り専用）からスケジュール・実打刻を取る。取れなければ punches_known=False。"""
-    if not employee_id:
-        return DayContext()
-    url = (
-        f"{base_url}?page_id=/working/daily_working_list&action_id=1&employee_id={employee_id}"
-        f"&working_date={day:%Y%m%d}&date_selection_type=1&year={day.year}&month={day.month:02d}"
-        f"&day={day.day:02d}&unable_edit=1&disable_check_point=1&disable_menu=1&show_only=1"
-    )
-    try:
-        page.goto(url)
-        page.wait_for_load_state("networkidle")
-        sched = page.evaluate(
-            "()=>{const s=document.querySelector('select[name=schedule_pattern_id]');"
-            "return s?s.options[s.selectedIndex].text.trim():null}"
-        )
-        if sched is None:
-            return DayContext()
-        # 実打刻の取得は未確認（ポップアップはスケジュール編集のみ）。判定不能として扱う
-        return DayContext(schedule_text=sched, punches_known=False)
-    except Exception:
-        logger.exception("日別データの取得失敗 employee_id=%s %s", employee_id, day)
-        return DayContext()
 
 
 def context_window(day: date, n: int = 3) -> list[date]:

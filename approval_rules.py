@@ -58,11 +58,26 @@ class StampRequest:
 
 
 @dataclass
+class DayPunch:
+    """管理者のタイムカードから読んだ1日分の実打刻。"""
+
+    day: date
+    schedule_text: str = ""
+    punch_in: time | None = None
+    punch_out: time | None = None
+    rests: list[tuple[time | None, time | None]] = field(default_factory=list)
+    pending_in: bool = False  # 申請中（未承認）の時刻は実打刻に含めない
+    pending_out: bool = False
+
+
+@dataclass
 class DayContext:
     schedule_text: str = ""
     punch_in: time | None = None
     punch_out: time | None = None
+    rests: list[tuple[time | None, time | None]] = field(default_factory=list)
     punches_known: bool = False
+    window: dict[date, DayPunch] = field(default_factory=dict)  # 対象日±3日の実打刻
 
 
 def _active(r: StampRequest) -> bool:
@@ -120,6 +135,7 @@ def check_request(
             reasons.append("時刻の矛盾: 出勤が退勤以上")
         else:
             hours = (datetime.combine(req.target_date, t_out) - datetime.combine(req.target_date, t_in)).seconds / 3600
+            hours -= _rest_hours(ctx)
             if hours > rules.max_hours:
                 reasons.append(f"勤務時間の異常: {hours:.1f}時間(上限{rules.max_hours:g})")
             elif hours < rules.min_hours:
@@ -128,9 +144,23 @@ def check_request(
         reasons.append("時間帯の異常: 出勤が早すぎる")
     if req.kind == OUT and req.req_dt and req.req_dt.time() > rules.latest_out:
         reasons.append("時間帯の異常: 退勤が遅すぎる")
+    # 申請していない側（実打刻 or 他の申請由来）の時刻も時間帯を確認する
+    if t_in is not None and not (req.kind == IN and req.req_dt) and t_in < rules.earliest_in:
+        reasons.append("時間帯の異常: 出勤が早すぎる(実打刻/他の申請)")
+    if t_out is not None and not (req.kind == OUT and req.req_dt) and t_out > rules.latest_out:
+        reasons.append("時間帯の異常: 退勤が遅すぎる(実打刻/他の申請)")
     if req.kind == IN and any(w in ctx.schedule_text for w in rules.day_off_words):
         reasons.append("シフトとの食い違い: 公休・シフト休の日に出勤の申請")
     return reasons
+
+
+def _rest_hours(ctx: DayContext) -> float:
+    """開始・終了が揃った休憩だけを合計する（片方だけの休憩は無視）。"""
+    total = 0.0
+    for start, end in ctx.rests:
+        if start and end and start < end:
+            total += (datetime.combine(date.min, end) - datetime.combine(date.min, start)).seconds / 3600
+    return total
 
 
 _KIND_RE = re.compile(r"\((出勤|退勤)\)")
