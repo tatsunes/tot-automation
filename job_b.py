@@ -347,8 +347,11 @@ def run(today: date, dry_run: bool, probe: date | None, send: bool) -> int:
         stats=(n_cand, opened, edit_errors), mismatches=mismatches,
     )
     # 開発中は実送信しない（送信は --send 指定時のみ）
-    notify.send(msg, dry_run=not send)
-    return 1 if failures else 0
+    sent = notify.send(msg, dry_run=not send)
+    # 終了コード: 0=正常 / 3=失敗あり(通知済み) / 4=通知自体が失敗（run.shが保険通知を送る）
+    if not sent:
+        return 4
+    return 3 if failures else 0
 
 
 def main() -> int:
