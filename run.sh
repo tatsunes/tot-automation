@@ -46,7 +46,7 @@ if [ "$LIVE" -eq 1 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
   .venv/bin/python notify.py --test --message "ToT週次ジョブが異常終了しました（ログ: $PWD/logs/cron.log）"
 fi
 
-# ジョブC（申請承認。承認操作は未実装で承認予定の一覧を通知するだけ）。Bが失敗してもCは実行する
+# ジョブC（申請承認。本番は機械チェックOKかつClaude approveの申請を一括承認して通知）。Bが失敗してもCは実行する
 # 終了コード: 0=正常 / 3=失敗あり(通知済み) / 4・その他=通知前に異常終了
 .venv/bin/python job_c.py "${MODE_ARGS[@]}"
 rc=$?

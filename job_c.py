@@ -137,7 +137,26 @@ def make_plan(
             plan.hold.append((r, machine[r.request_id] + v["reasons"]))
         else:
             plan.approve.append(r)
+    _hold_same_day(plan)
     return plan
+
+
+SAME_DAY_REASON = "同じ日の他の申請が保留のため"
+
+
+def _hold_same_day(plan: Plan) -> None:
+    """同じ人・同じ日の申請が1件でも保留なら、その日の申請をすべて保留にする（片方だけ承認してエラーが残るのを防ぐ）。"""
+    def key(r: StampRequest) -> tuple[str, Any]:
+        return (r.emp_code or r.name, r.target_date)
+
+    held = {key(r) for r, _ in plan.hold}
+    keep: list[StampRequest] = []
+    for r in plan.approve:
+        if key(r) in held:
+            plan.hold.append((r, [SAME_DAY_REASON]))
+        else:
+            keep.append(r)
+    plan.approve = keep
 
 
 def fmt_req(r: StampRequest) -> str:
@@ -145,12 +164,50 @@ def fmt_req(r: StampRequest) -> str:
     return f"{r.name} {r.target_date.month}/{r.target_date.day} {r.kind}{t}"
 
 
-def build_notice(plan: Plan, dry_run: bool) -> str:
+@dataclass
+class ApplyResult:
+    """承認操作の結果。attempted=False は押していない（dry-run・承認予定なし・fatal）。"""
+    attempted: bool = False
+    done_ids: list[str] = field(default_factory=list)
+    reason: str = ""  # 空でなければ途中で止まった
+
+
+def execute_plan(plan: Plan, dry_run: bool, press_fn) -> ApplyResult:
+    """承認予定だけを press_fn(ids) に渡す。dry-run・fatal・承認予定なしでは押さない。"""
+    res = ApplyResult()
+    if dry_run or plan.fatal or not plan.approve:
+        return res
+    res.attempted = True
+    done: list[str] = []
+    try:
+        res.reason = press_fn({r.request_id for r in plan.approve}, done)
+    except Exception as e:  # 押す途中の想定外でも通知まで進める
+        logger.exception("承認操作で例外")
+        res.reason = f"例外: {type(e).__name__}（承認済みの有無は私の承認待ちで要確認）"
+    res.done_ids = list(done)
+    return res
+
+
+def build_notice(plan: Plan, dry_run: bool, result: ApplyResult | None = None) -> str:
+    result = result or ApplyResult()
     lines = ["[ToT自動化] 申請承認チェック"]
     if plan.fatal:
         lines.append(f"※1件も承認しません: {plan.fatal}")
-    if plan.approve:
-        head = "承認予定（承認操作は未実装のため実行していません）"
+    if result.attempted:
+        done = set(result.done_ids)
+        ok = [r for r in plan.approve if r.request_id in done]
+        ng = [r for r in plan.approve if r.request_id not in done]
+        if result.reason:
+            lines.append(f"※承認の途中で止まりました: {result.reason}")
+            lines.append(f"承認できた {len(ok)}件 / できなかった {len(ng)}件")
+        if ok:
+            lines.append(f"■承認した申請 {len(ok)}件")
+            lines += [f"・{fmt_req(r)}" for r in ok]
+        if ng:
+            lines.append(f"■承認できなかった申請 {len(ng)}件")
+            lines += [f"・{fmt_req(r)}" for r in ng]
+    elif plan.approve:
+        head = "承認予定（dry-runのため押していません）" if dry_run else "承認予定（承認していません）"
         lines.append(f"■{head} {len(plan.approve)}件")
         lines += [f"・{fmt_req(r)}" for r in plan.approve]
     if plan.hold:
@@ -159,10 +216,9 @@ def build_notice(plan: Plan, dry_run: bool) -> str:
             lines.append(f"・{fmt_req(r)}: " + " / ".join(reasons))
     if plan.foreign:
         lines.append(f"■Reset巻以外の従業員の申請（対象外） {len(plan.foreign)}件")
-    if plan.other_counts:
-        lines.append("■打刻申請以外の承認待ち: " + ", ".join(f"{k}{v}件" for k, v in plan.other_counts.items()))
-    if len(lines) == 1:
-        lines.append("承認待ちはありません")
+    lines.append("■打刻申請以外の承認待ち: " + (", ".join(f"{k}{v}件" for k, v in plan.other_counts.items()) or "0件"))
+    if not (plan.approve or plan.hold or plan.foreign or plan.other_counts or plan.fatal):
+        lines = [lines[0], "承認待ちはありません"]
     return "\n".join(lines)
 
 
@@ -215,14 +271,17 @@ def run(dry_run: bool, max_pending: int | None = None, dump_path: str = "") -> i
             if len(pending) <= rules.max_pending:
                 list_url = admin_timecard.daily_list_url(page)
                 contexts, nearby = collect_contexts(page, list_url, [r for r in pending if rules.section_label in r.emp_section])
+            plan = make_plan(pending, finished, contexts, nearby, counts, rules, now)
+            if dump_path:
+                dump_json(plan, dump_path)
+            shot = str(common.BASE_DIR / "screenshots" / f"{now:%Y%m%d_%H%M%S}_weekly_bulk")
+            result = execute_plan(plan, dry_run, lambda ids, done: press_bulk(page, pending, ids, shot, done))
         finally:
             browser.close()
-    plan = make_plan(pending, finished, contexts, nearby, counts, rules, now)
-    if dump_path:
-        dump_json(plan, dump_path)
-    sent = notify.send(build_notice(plan, dry_run), dry_run=dry_run)
-    if not dry_run:
-        logger.warning("承認操作は未実装のため、承認は行っていません（承認予定%d件）", len(plan.approve))
+    logger.info("承認結果: 承認=%d 押した=%s 止まった理由=%s", len(result.done_ids), result.attempted, result.reason)
+    sent = notify.send(build_notice(plan, dry_run, result), dry_run=dry_run)
+    if result.reason:
+        return 3 if sent else 4
     return 0 if sent else 4
 
 
@@ -457,6 +516,12 @@ def _bulk_flow(page, ids, rules, now, shot, done: list[str], skipped: list[str])
         for r, m in hits:
             logger.error("機械チェックに該当 request=%s: %s", r.request_id, m)
         return f"機械チェックに該当 {len(hits)}件（{fmt_req(hits[0][0])} ほか）。1件も承認していません"
+    return press_bulk(page, pending, target, shot, done)
+
+
+def press_bulk(page, pending: list[StampRequest], target: set[str], shot: str, done: list[str]) -> str:
+    """機械チェック済みのtarget IDだけを、チェック→一括承認ボタン1回で承認する共通処理。
+    pending は押す前に読んだ私の承認待ち。問題があれば理由の文字列を返す（空なら正常）。done に承認できたIDを入れる。"""
     # 画面を戻してチェック操作
     ap.open_approval(page)
     if not ap.apply_filter(page):
