@@ -25,9 +25,9 @@ shift:
     奥山: 奥山
     植村: 植村
     山本: 山本
-  work_symbols: ["〇", "／", "新潟", "県央"]
+  work_symbols: ["〇", "／", "新潟", "県央", "東京", "新発田"]
   off_symbols: ["✕"]
-  skip_symbols: ["有"]
+  skip_symbols: ["有", "夏休み"]
   # パターン名（空白は無視して照合）
   work_pattern: "■社員9:40-19:30"
   holiday_pattern: "◎日祝 社員9:40-18:00"

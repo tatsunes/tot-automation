@@ -14,9 +14,9 @@ CFG = {
     "name_col": 2,
     "first_day_col": 3,
     "name_map": {"志賀": "志賀", "中野": "高橋 舜太"},
-    "work_symbols": ["〇", "／", "新潟", "県央"],
+    "work_symbols": ["〇", "／", "新潟", "県央", "東京", "新発田"],
     "off_symbols": ["✕"],
-    "skip_symbols": ["有"],
+    "skip_symbols": ["有", "夏休み"],
 }
 
 
@@ -45,7 +45,7 @@ def test_normalize_removes_direction_marks_and_unifies_cross():
 
 
 def test_parse_ok_and_plan_holidays():
-    cells = ["〇", "✕", "〇", "有", "新潟"] + ["〇"] * 26
+    cells = ["〇", "✕", "〇", "有", "新潟", "東京", "新発田", "夏休み"] + ["〇"] * 23
     v = make_values({5: ["志賀", *cells], 6: ["中野", *cells]})
     p = sheet.parse_shift(v, 2027, 1, CFG)
     assert p.issues == []
@@ -57,14 +57,17 @@ def test_parse_ok_and_plan_holidays():
     assert ("志賀", 4) not in by  # 有は触らない
     assert by[("志賀", 5)] == sheet.KIND_SHA  # 勤務地メモ・火曜
     assert by[("志賀", 11)] == sheet.KIND_NICHI  # 成人の日
-    assert len(plan) == 2 * 30
+    assert by[("志賀", 6)] == sheet.KIND_SHA  # 東京(水曜)
+    assert by[("志賀", 7)] == sheet.KIND_SHA  # 新発田(木曜)
+    assert ("志賀", 8) not in by  # 夏休みは有と同じ
+    assert len(plan) == 2 * 29
 
 
 def test_issue_unknown_symbol_and_name():
-    cells = ["〇"] * 30 + ["夏休み"]
+    cells = ["〇"] * 30 + ["謎記号"]
     v = make_values({5: ["志賀", *cells], 6: ["謎の人", *cells]})
     p = sheet.parse_shift(v, 2027, 1, CFG)
-    assert any("知らない記号" in i and "夏休み" in i for i in p.issues)
+    assert any("知らない記号" in i and "謎記号" in i for i in p.issues)
     assert any("対応不明の名前" in i for i in p.issues)
 
 
