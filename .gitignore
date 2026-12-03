@@ -5,3 +5,4 @@ screenshots/
 .lw_token_cache.json
 __pycache__/
 .pytest_cache/
+state/

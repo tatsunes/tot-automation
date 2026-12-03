@@ -9,6 +9,7 @@ from datetime import date, datetime, time
 import common
 import login
 import notify
+import submitted
 import timecard
 from playwright.sync_api import Page, sync_playwright
 from punch_rules import (
@@ -27,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 TYPE_CODES = {IN: "1", OUT: "2"}
 WEEK = "月火水木金土日"
+EDIT_ERROR_TEXT = "エラー勤務"
 BLANK_ROW_MAX_SUFFIX = 3  # 空行の name は _1 から始まる（既存打刻は長い打刻ID）
 
 
@@ -171,10 +173,18 @@ def fill_punch_form(
     return readback
 
 
-def submit_and_verify(page: Page, day: date) -> bool:
-    # 本番モード専用。送信後にタイムカードで [申] 表示を確認する
-    with page.expect_navigation(timeout=30000):
-        page.locator("button#button_01.specific-saveButtonBottom").click()
+def submit_and_verify(page: Page, day: date, kinds: list[str]) -> bool:
+    # 本番モード専用。クリックした時点で記録する（遷移失敗でも二重申請しないため）
+    clicked = False
+    try:
+        with page.expect_navigation(timeout=30000):
+            page.locator("button#button_01.specific-saveButtonBottom").click()
+            clicked = True
+    finally:
+        if clicked:
+            ts = datetime.now().isoformat(timespec="seconds")
+            for kind in kinds:
+                submitted.record(day, kind, ts)
     page.wait_for_load_state("networkidle", timeout=30000)
     if page.locator(".htBlock-messageArea--error").count() > 0:
         logger.error(
@@ -192,9 +202,14 @@ def back_to_timecard(page: Page, year: int, month: int) -> None:
     timecard.goto_month(page, year, month)
 
 
-def process_request(page: Page, dec: Decision, remark: str, dry_run: bool) -> bool:
+def process_request(
+    page: Page, dec: Decision, remark: str, dry_run: bool, require_error: bool = True
+) -> bool:
     day = dec.day
     open_punch_request(page, day)
+    # 編集画面の「エラー勤務」表示で二重確認（タイムカード側の検出が外れた場合の歯止め）
+    if require_error and EDIT_ERROR_TEXT not in page.inner_text("body"):
+        raise RuntimeError(f"{fmt_day(day)} 編集画面にエラー勤務の表示がないため申請しない")
     fill_punch_form(page, day, dec.requests, remark)
     page.screenshot(
         path=str(common.screenshot_path(f"edit_{day:%Y%m%d}")), full_page=True
@@ -205,7 +220,7 @@ def process_request(page: Page, dec: Decision, remark: str, dry_run: bool) -> bo
             fmt_day(day),
         )
         return True
-    ok = submit_and_verify(page, day)
+    ok = submit_and_verify(page, day, [k for k, _ in dec.requests])
     page.screenshot(
         path=str(common.screenshot_path(f"submitted_{day:%Y%m%d}")), full_page=True
     )
@@ -234,7 +249,9 @@ def run(today: date, dry_run: bool, probe: date | None, send: bool) -> int:
                 for ym in months:
                     timecard.goto_month(page, *ym)
                     records += timecard.read_month(page)
-                decisions = decide_period(records, today, rules)
+                decisions = submitted.apply_submitted(
+                    decide_period(records, today, rules), submitted.load()
+                )
                 if probe is not None:
                     # 編集画面の動作確認用: 指定日をエラー行とみなしてREQUEST判定を作る（dry-run専用）
                     src = next((r for r in records if r.day == probe), None)
@@ -247,7 +264,9 @@ def run(today: date, dry_run: bool, probe: date | None, send: bool) -> int:
                 for dec in [d for d in decisions if d.action is Action.REQUEST]:
                     try:
                         timecard.goto_month(page, dec.day.year, dec.day.month)
-                        if process_request(page, dec, remark, dry_run):
+                        if process_request(
+                            page, dec, remark, dry_run, dec.day != probe
+                        ):
                             done.append(dec.day)
                         else:
                             failures.append(f"{fmt_day(dec.day)} 申請に失敗")
