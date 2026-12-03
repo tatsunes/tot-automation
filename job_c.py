@@ -154,6 +154,11 @@ def build_notice(plan: Plan, dry_run: bool) -> str:
     return "\n".join(lines)
 
 
+def _alert(text: str, dry_run: bool) -> int:
+    # 終了コード: 3=失敗(通知済み) / 4=通知自体が失敗（run.shが保険通知を送る）
+    return 3 if notify.send(text, dry_run=dry_run) else 4
+
+
 def run(dry_run: bool) -> int:
     cfg = common.load_config()
     rules = ApprovalRules.from_config(cfg)
@@ -163,20 +168,17 @@ def run(dry_run: bool) -> int:
         page = browser.new_page(viewport={"width": 1500, "height": 1600})
         try:
             if not login.login(page, "admin"):
-                notify.send("[ToT自動化] 申請承認: ログイン失敗。承認は行いません", dry_run=dry_run)
-                return 1
+                return _alert("[ToT自動化] 申請承認: ログイン失敗。承認は行いません", dry_run)
             import job_b
 
             job_b.dismiss_welcome_modal(page)
             ap.open_approval(page)
             if not ap.apply_filter(page):
-                notify.send("[ToT自動化] 申請承認: 0058 Reset巻の絞り込みを確認できず、1件も承認しません", dry_run=dry_run)
-                return 1
+                return _alert("[ToT自動化] 申請承認: 0058 Reset巻の絞り込みを確認できず、1件も承認しません", dry_run)
             counts = ap.read_counts(page)
             pending = ap.read_stamp_requests(page) if counts[ap.CATEGORIES[1]] else []
             if not ap.filter_effective(page):
-                notify.send("[ToT自動化] 申請承認: 絞り込み状態が変わったため、1件も承認しません", dry_run=dry_run)
-                return 1
+                return _alert("[ToT自動化] 申請承認: 絞り込み状態が変わったため、1件も承認しません", dry_run)
             ap.switch_tab(page, ap.TAB_FINISHED)
             finished = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
             contexts: dict[str, DayContext] = {}
@@ -187,24 +189,24 @@ def run(dry_run: bool) -> int:
         finally:
             browser.close()
     plan = make_plan(pending, finished, contexts, nearby, counts, rules, now)
-    notify.send(build_notice(plan, dry_run), dry_run=dry_run)
+    sent = notify.send(build_notice(plan, dry_run), dry_run=dry_run)
     if not dry_run:
         logger.warning("承認操作は未実装のため、承認は行っていません（承認予定%d件）", len(plan.approve))
-    return 0
+    return 0 if sent else 4
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--send", action="store_true", help="通知を実送信する（未指定はログ出力のみ）")
     args = parser.parse_args()
     common.setup_logging("job_c")
     common.load_env()
     try:
-        return run(args.dry_run)
+        return run(args.dry_run or not args.send)
     except Exception:
         logger.exception("ジョブC失敗")
-        notify.send("[ToT自動化] 申請承認: エラー終了。承認は行っていません", dry_run=args.dry_run)
-        return 1
+        return _alert("[ToT自動化] 申請承認: エラー終了。承認は行っていません", args.dry_run or not args.send)
 
 
 if __name__ == "__main__":

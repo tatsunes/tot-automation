@@ -32,3 +32,13 @@ shift:
   work_pattern: "■社員9:40-19:30"
   holiday_pattern: "◎日祝 社員9:40-18:00"
   off_pattern: "公休・シフト休"
+
+# ジョブC: 申請承認の機械チェック基準（approval_rules.py の既定値と同じ）
+approval:
+  section_label: "Reset巻"
+  earliest_in: "08:00"
+  latest_out: "21:30"
+  min_hours: 4
+  max_hours: 12
+  max_pending: 20
+  day_off_words: ["公休", "シフト休"]

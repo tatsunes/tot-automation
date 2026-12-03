@@ -1,6 +1,6 @@
 #!/bin/bash
 # 使い方: run.sh <python-script> [args...]  (例: run.sh login.py --role admin --dry-run)
-#         run.sh weekly [--dry-run]  週次ジョブ（ジョブB。--dry-run なしは本番送信）
+#         run.sh weekly [--dry-run]  週次ジョブ（ジョブB→ジョブC。--dry-run なしは本番送信）
 #         run.sh shift [--dry-run] [--month YYYY-MM]  月次シフト登録（ジョブA。--dry-run なしは本番保存・通知送信）
 set -u
 cd "$(dirname "$0")" || exit 1
@@ -46,6 +46,13 @@ if [ "$LIVE" -eq 1 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
   .venv/bin/python notify.py --test --message "ToT週次ジョブが異常終了しました（ログ: $PWD/logs/cron.log）"
 fi
 
-# ジョブC: 未作成。作成後ここに追加する（Bが失敗してもCは実行する）
+# ジョブC（申請承認。承認操作は未実装で承認予定の一覧を通知するだけ）。Bが失敗してもCは実行する
+# 終了コード: 0=正常 / 3=失敗あり(通知済み) / 4・その他=通知前に異常終了
+.venv/bin/python job_c.py "${MODE_ARGS[@]}"
+rc=$?
+if [ "$LIVE" -eq 1 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+  echo "[$(date -Iseconds)] job_c 異常終了 rc=$rc 保険通知を送信"
+  .venv/bin/python notify.py --test --message "ToT週次ジョブC 異常終了（ログ: $PWD/logs/cron.log）"
+fi
 
 exit 0
