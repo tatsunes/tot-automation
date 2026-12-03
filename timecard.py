@@ -10,31 +10,34 @@ from punch_rules import DayRecord
 
 logger = logging.getLogger(__name__)
 
-ROW_SELECTOR = "tr:has(select.htBlock-selectOther)"
+ROW_SELECTOR = "tr:has(select.htBlock-selectOther), tr:has(td.start_end_timerecord)"
 
 # 日別テーブルの各行から必要な値だけを取り出す（打刻セルの位置情報テキストは除外）
 READ_ROWS_JS = """() => {
-  const sel = document.querySelector('select.htBlock-selectOther');
-  if (!sel) return null;
-  const table = sel.closest('table');
+  const isRow = (r) => r.querySelector('select.htBlock-selectOther') || r.querySelector('td.start_end_timerecord');
+  const first = [...document.querySelectorAll('tr')].find(isRow);
+  if (!first) return null;
+  const table = first.closest('table');
   const cellInfo = (td) => {
     if (!td) return {sign: '', text: ''};
     const c = td.cloneNode(true);
     c.querySelectorAll('.specific-record_additional_info').forEach(e => e.remove());
-    const signEl = c.querySelector('[class*="record_sign"]');
+    const signEl = c.querySelector('[class*="record_sign"], .specific-requested');
     const sign = signEl ? signEl.textContent.trim() : '';
     if (signEl) signEl.remove();
     return {sign: sign, text: c.textContent.replace(/\\s+/g, ' ').trim()};
   };
   const isPink = (bg) => /rgb\\(252, 175, 183\\)|rgb\\(255, 214, 218\\)|rgb\\(255, 237, 239\\)/.test(bg);
-  const rows = [...table.querySelectorAll('tr')].filter(r => r.querySelector('select.htBlock-selectOther'));
+  const rows = [...table.querySelectorAll('tr')].filter(isRow);
   return rows.map(r => {
     const tds = [...r.children];
     const byCls = (name) => tds.filter(td => td.classList.contains(name));
     const rec = byCls('start_end_timerecord');
     const dayTd = r.querySelector('td.htBlock-scrollTable_day');
     const markup = r.outerHTML;
-    const error = /warn|alart_icon_error|⚠|⚠/i.test(markup.replace(/<option[\\s\\S]*?<\\/option>/g, ''))
+    const realError = !!r.querySelector('img.specific-status_close, [title="エラー勤務です。"]')
+      || tds.some(td => td.classList.contains('specific-uncomplete'));
+    const error = realError || /warn|alart_icon_error|⚠|⚠/i.test(markup.replace(/<option[\\s\\S]*?<\\/option>/g, ''))
       || tds.some(td => isPink(getComputedStyle(td).backgroundColor))
       || isPink(getComputedStyle(r).backgroundColor);
     return {
