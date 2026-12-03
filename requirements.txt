@@ -1,0 +1,9 @@
+playwright
+jpholiday
+gspread
+PyYAML
+python-dotenv
+requests
+PyJWT[crypto]
+cryptography
+pytest

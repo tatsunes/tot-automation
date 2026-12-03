@@ -1,0 +1,10 @@
+# 通知先（LINE WORKS個人宛）
+notify:
+  user_id: 49f9f703-b315-4cce-1b0d-051aa2600a3e  # 志賀 達哉
+
+# ジョブB: 打刻漏れ補完ルール
+punch:
+  clock_in: "09:20"
+  weekday_out: "20:00"
+  holiday_out: "18:30"
+  remark: "打刻漏れの為"
