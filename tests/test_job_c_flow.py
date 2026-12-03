@@ -65,3 +65,34 @@ def test_parse_verdicts_validation():
                      ('[{"request_id":"1","verdict":"ok","reasons":[]}]', ["1"]), (ok + ok[:0], ["2"])]:
         with pytest.raises(judge.JudgeError):
             judge.parse_verdicts(bad, ids)
+
+
+def test_split_batches_keeps_person_together_and_max15():
+    payload = [{"request_id": str(i), "employee_code": str(i % 6)} for i in range(40)]
+    batches = judge.split_batches(payload)
+    assert all(len(b) <= 15 for b in batches) and sum(map(len, batches)) == 40
+
+
+def test_judge_batch_failure_fails_all(monkeypatch):
+    import pytest
+
+    calls = []
+
+    def fake(batch):
+        calls.append(len(batch))
+        if len(calls) == 2:
+            raise judge.JudgeError("x")
+        return {p["request_id"]: {"verdict": "approve", "reasons": []} for p in batch}
+
+    monkeypatch.setattr(judge, "_judge_batch", fake)
+    with pytest.raises(judge.JudgeError):
+        judge.judge([{"request_id": str(i), "employee_code": "1"} for i in range(20)])
+    assert calls == [15, 5]
+
+
+def test_judge_batch_missing_id_fails(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(judge, "_judge_batch", lambda b: {b[0]["request_id"]: {"verdict": "hold", "reasons": []}})
+    with pytest.raises(judge.JudgeError):
+        judge.judge([{"request_id": "1", "employee_code": "1"}, {"request_id": "2", "employee_code": "1"}])

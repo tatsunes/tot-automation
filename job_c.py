@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import json
 import logging
 import sys
 from dataclasses import dataclass, field
@@ -26,6 +28,7 @@ class Plan:
     foreign: list[StampRequest] = field(default_factory=list)  # 0058以外の従業員（対象外）
     other_counts: dict[str, int] = field(default_factory=dict)
     fatal: str = ""  # 空でなければ1件も承認しない
+    details: dict[str, dict[str, Any]] = field(default_factory=dict)  # 申請ID -> 機械チェック・判定・判断材料
 
 
 def _fmt_punch(t_in: time | None, t_out: time | None, rests: list[tuple[time | None, time | None]]) -> dict[str, Any]:
@@ -57,6 +60,12 @@ def to_payload(
             d.isoformat(): _fmt_punch(p.punch_in, p.punch_out, p.rests)
             for d, p in sorted(ctx.window.items()) if d != req.target_date
         },
+        "same_person_other_requests": [
+            {"request_id": o.request_id, "date": o.target_date.isoformat(), "kind": o.kind,
+             "time": o.req_dt.strftime("%H:%M") if o.req_dt else None, "status": o.status}
+            for o in others
+            if o.emp_code == req.emp_code and o.request_id != req.request_id
+        ],
         "other_requests_same_person_day": [
             {"kind": o.kind, "time": o.req_dt.strftime("%H:%M") if o.req_dt else None, "status": o.status}
             for o in others
@@ -112,6 +121,7 @@ def make_plan(
         to_payload(r, machine[r.request_id], contexts.get(r.request_id, DayContext()), nearby.get(r.request_id, {}), everyone)
         for r in mine
     ]
+    plan.details = {p["request_id"]: {"payload": p, "machine": p["machine_reasons"]} for p in payload}
     try:
         verdicts = judge_fn(payload)
     except judge.JudgeError as e:
@@ -121,6 +131,7 @@ def make_plan(
         return plan
     for r in mine:
         v = verdicts[r.request_id]
+        plan.details[r.request_id].update(verdict=v["verdict"], claude_reasons=v["reasons"])
         if machine[r.request_id] or v["verdict"] != "approve":
             plan.hold.append((r, machine[r.request_id] + v["reasons"]))
         else:
@@ -159,9 +170,27 @@ def _alert(text: str, dry_run: bool) -> int:
     return 3 if notify.send(text, dry_run=dry_run) else 4
 
 
-def run(dry_run: bool) -> int:
+def dump_json(plan: Plan, path: str) -> None:
+    """申請ごとの判定結果をJSONに書く（xlsx作成用。個人情報を含むので扱い注意）。"""
+    hold_ids = {r.request_id for r, _ in plan.hold}
+    rows = []
+    for r in [*plan.approve, *(r for r, _ in plan.hold)]:
+        d = plan.details.get(r.request_id, {})
+        rows.append({
+            **d.get("payload", {"request_id": r.request_id, "name": r.name}),
+            "claude_verdict": d.get("verdict"),
+            "claude_reasons": d.get("claude_reasons", []),
+            "final": "保留" if r.request_id in hold_ids else "承認予定",
+        })
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"fatal": plan.fatal, "rows": rows}, f, ensure_ascii=False, indent=1)
+
+
+def run(dry_run: bool, max_pending: int | None = None, dump_path: str = "") -> int:
     cfg = common.load_config()
     rules = ApprovalRules.from_config(cfg)
+    if max_pending is not None:
+        rules = dataclasses.replace(rules, max_pending=max_pending)  # 手動実行時のみ上限を上書き
     now = datetime.now()
     with sync_playwright() as p:
         browser = login.launch(p)
@@ -189,21 +218,86 @@ def run(dry_run: bool) -> int:
         finally:
             browser.close()
     plan = make_plan(pending, finished, contexts, nearby, counts, rules, now)
+    if dump_path:
+        dump_json(plan, dump_path)
     sent = notify.send(build_notice(plan, dry_run), dry_run=dry_run)
     if not dry_run:
         logger.warning("承認操作は未実装のため、承認は行っていません（承認予定%d件）", len(plan.approve))
     return 0 if sent else 4
 
 
+def approve_one(request_id: str, max_pending: int | None = None) -> int:
+    """指定した1件だけ承認ボタンを押し、画面と移動先を確認して止まる（本番承認の動作確認用）。
+
+    機械チェックだけは再実行して、問題のある申請は押さない。Claude判定は行わないので、
+    押す前に dry-run の結果で「承認予定」だったIDを指定すること。
+    """
+    cfg = common.load_config()
+    rules = ApprovalRules.from_config(cfg)
+    now = datetime.now()
+    shot = str(common.BASE_DIR / "screenshots" / f"{now:%Y%m%d_%H%M%S}_approve_{request_id}")
+    with sync_playwright() as p:
+        browser = login.launch(p)
+        page = browser.new_page(viewport={"width": 1500, "height": 1600})
+        try:
+            if not login.login(page, "admin"):
+                logger.error("ログイン失敗。押しません")
+                return 3
+            import job_b
+
+            job_b.dismiss_welcome_modal(page)
+            ap.open_approval(page)
+            if not ap.apply_filter(page):
+                logger.error("絞り込みを確認できない。押しません")
+                return 3
+            pending = ap.read_stamp_requests(page) if ap.read_counts(page)[ap.CATEGORIES[1]] else []
+            target = next((r for r in pending if r.request_id == request_id), None)
+            if target is None or rules.section_label not in target.emp_section:
+                logger.error("申請ID %s は私の承認待ち(Reset巻)にない。押しません", request_id)
+                return 3
+            finished_page_state = ap.filter_effective(page)
+            if not finished_page_state:
+                return 3
+            list_url = admin_timecard.daily_list_url(page)
+            ap.switch_tab(page, ap.TAB_PENDING)
+            contexts, _ = collect_contexts(page, list_url, [target])
+            machine = check_request(target, pending, contexts.get(request_id, DayContext()), rules, now)
+            if machine:
+                logger.error("機械チェックに該当: %s。押しません", machine)
+                return 3
+            # collect_contexts が画面遷移するため、承認待ち一覧に戻って押す
+            ap.open_approval(page)
+            if not ap.apply_filter(page):
+                return 3
+            ap.read_stamp_requests(page)  # 打刻申請ブロックを展開する
+            res = ap.click_approve_one(page, request_id, shot)
+            logger.info("承認ボタン1回押下の結果: %s", res)
+            if res["clicked"] != "yes":
+                return 3
+            ap.open_approval(page)
+            ap.apply_filter(page)
+            where = ap.locate_request(page, request_id)
+            moved = where in ("others", "finished")
+            logger.info("押下後の所在: %s（移動確認=%s）。ここで停止します", where, moved)
+            return 0 if moved else 3
+        finally:
+            browser.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--max-pending", type=int, default=None, help="承認待ち件数の上限を手動実行時のみ上書き")
+    parser.add_argument("--dump-json", default="", help="判定結果をJSONで書き出すパス")
+    parser.add_argument("--approve-one", default="", metavar="申請ID", help="1件だけ承認ボタンを押して画面を確認し、止まる")
     parser.add_argument("--send", action="store_true", help="通知を実送信する（未指定はログ出力のみ）")
     args = parser.parse_args()
     common.setup_logging("job_c")
     common.load_env()
     try:
-        return run(args.dry_run or not args.send)
+        if args.approve_one:
+            return approve_one(args.approve_one, args.max_pending)
+        return run(args.dry_run or not args.send, args.max_pending, args.dump_json)
     except Exception:
         logger.exception("ジョブC失敗")
         return _alert("[ToT自動化] 申請承認: エラー終了。承認は行っていません", args.dry_run or not args.send)

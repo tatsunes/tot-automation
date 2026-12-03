@@ -133,3 +133,68 @@ def parse_row(r: dict) -> StampRequest:
 
 def context_window(day: date, n: int = 3) -> list[date]:
     return [day + timedelta(days=i) for i in range(-n, n + 1)]
+
+
+TAB_OTHERS = "他者の承認待ち"
+ROW_INFO_JS = """(rid) => {
+  const f = document.querySelector('#approve_flag_' + rid);
+  const row = f ? f.closest('tr') : null;
+  if (!row) return null;
+  return [...row.querySelectorAll('button, input[type=button], input[type=submit], a.btn, a[class*=button]')].map(e => ({
+    tag: e.tagName, id: e.id || '', name: e.getAttribute('name') || '',
+    text: (e.value || e.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 30),
+  }));
+}"""
+
+
+def find_approve_button(page: Page, request_id: str):
+    """対象行の個別承認ボタン approve_<ID> を返す。ちょうど1つに特定できなければ None（押さない）。"""
+    info = page.evaluate(ROW_INFO_JS, request_id)
+    logger.info("行内のボタン候補 request=%s: %s", request_id, info)
+    if info is None:
+        return None
+    loc = page.locator(f'{TABLE} [id="approve_{request_id}"], {TABLE} [name="approve_{request_id}"]')
+    if loc.count() != 1:
+        logger.error("approve_%s を1つに特定できない(count=%d)。押さずに中止", request_id, loc.count())
+        return None
+    return loc.first
+
+
+def click_approve_one(page: Page, request_id: str, shot_prefix: str) -> dict[str, str]:
+    """承認ボタンを1回だけ押し、直後の画面（ダイアログ・モーダル）を記録して止まる。追加の操作はしない。"""
+    result = {"clicked": "no", "dialog": "", "modal_text": ""}
+    btn = find_approve_button(page, request_id)
+    if btn is None:
+        return result
+    dialogs: list[str] = []
+
+    def on_dialog(d) -> None:
+        # ネイティブの確認ダイアログは中身を記録してキャンセル側で閉じる（確定させない）
+        dialogs.append(f"{d.type}: {d.message}")
+        d.dismiss()
+
+    page.once("dialog", on_dialog)
+    page.screenshot(path=f"{shot_prefix}_before.png")
+    btn.click()
+    result["clicked"] = "yes"
+    page.wait_for_timeout(1500)
+    page.screenshot(path=f"{shot_prefix}_after.png")
+    result["dialog"] = " | ".join(dialogs)
+    modal = page.locator(".modal:visible, [role=dialog]:visible, .ui-dialog:visible")
+    if modal.count():
+        result["modal_text"] = re.sub(r"\s+", " ", modal.first.inner_text())[:300]
+    return result
+
+
+def locate_request(page: Page, request_id: str) -> str:
+    """申請IDがどのタブにあるか確認する。pending / others / finished / none。"""
+    for key, tab in (("pending", TAB_PENDING), ("others", TAB_OTHERS), ("finished", TAB_FINISHED)):
+        if tab != TAB_PENDING:
+            page.locator(f"a:has-text('{tab}')").first.click()
+            page.wait_for_load_state("networkidle")
+        if page.locator(f"{TABLE} #approve_flag_{request_id}").count():
+            return key
+        if read_counts(page)[CATEGORIES[1]]:
+            if any(r.request_id == request_id for r in read_stamp_requests(page)):
+                return key
+    return "none"

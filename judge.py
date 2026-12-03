@@ -17,6 +17,7 @@ CLAUDE_PATH_EXTRA = "/home/ubuntu/.npm-global/bin"
 TIMEOUT_SEC = 300
 LIMIT_WORDS = ("usage limit", "rate limit", "limit reached", "上限")
 VERDICTS = ("approve", "hold")
+BATCH_SIZE = 15
 
 
 class JudgeError(Exception):
@@ -59,8 +60,29 @@ def parse_verdicts(text: str, expected_ids: list[str]) -> dict[str, dict[str, An
     return out
 
 
+def split_batches(payload: list[dict[str, Any]], size: int = BATCH_SIZE) -> list[list[dict[str, Any]]]:
+    """従業員単位でまとめて並べ替え、size件ずつに分ける（同じ人はなるべく同じバッチに入る）。"""
+    ordered = sorted(payload, key=lambda p: str(p.get("employee_code", "")))
+    return [ordered[i:i + size] for i in range(0, len(ordered), size)]
+
+
 def judge(payload: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """claude -p で判定。失敗時は JudgeError（呼び出し側は1件も承認しない）。"""
+    """申請をバッチに分けて判定する。どれか1バッチでも失敗・ID過不足なら JudgeError（1件も承認しない）。"""
+    expected = [str(p["request_id"]) for p in payload]
+    if len(set(expected)) != len(expected):
+        raise JudgeError("入力の申請IDが重複")
+    batches = split_batches(payload)
+    out: dict[str, dict[str, Any]] = {}
+    for i, batch in enumerate(batches, 1):
+        logger.info("Claude判定 バッチ%d/%d (%d件)", i, len(batches), len(batch))
+        out.update(_judge_batch(batch))
+    if set(out) != set(expected):
+        raise JudgeError("申請IDが過不足")
+    return out
+
+
+def _judge_batch(payload: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """claude -p を1回呼んで判定。失敗時は JudgeError。"""
     expected = [str(p["request_id"]) for p in payload]
     cmd = [
         "claude", "-p",
