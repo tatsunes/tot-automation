@@ -29,7 +29,7 @@ PORT = int(os.environ.get("TOT_CALLBACK_PORT", "8511"))
 MAX_BODY = 64 * 1024
 RUN_SH = common.BASE_DIR / "run.sh"
 LOCK_FILE = "/tmp/tot.lock"
-PAYLOAD_RE = re.compile(r"tot:(ok|no):([A-Za-z0-9_-]+)")
+PAYLOAD_RE = re.compile(r"tot:(ok|no|test):([A-Za-z0-9_-]+)")
 
 
 def load_secrets() -> tuple[str, str] | None:
@@ -52,6 +52,18 @@ def extract_payload(event: dict[str, Any]) -> str:
     return str(content.get("postback") or "")
 
 
+def describe_shape(event: dict[str, Any]) -> str:
+    # 受け取ったリクエストの形だけを返す（本文・ID・秘密値は含めない）
+    content = event.get("content") or {}
+    if event.get("type") == "postback":
+        where = "postbackイベント(data)"
+    elif content.get("postback"):
+        where = "message.postback"
+    else:
+        where = "postbackなし"
+    return f"type={event.get('type')} content.type={content.get('type')} postbackの場所={where} keys={sorted(event)}"
+
+
 def start_transcription(year: int, month: int, token: str) -> None:
     # 二重起動防止は flock、LINE WORKSの待ち時間内に返すため裏で起動する
     cmd = ["flock", "-w", "900", LOCK_FILE, str(RUN_SH), "shift", "--month", f"{year}-{month:02d}", "--proposal", token]
@@ -64,14 +76,23 @@ def handle_event(event: dict[str, Any]) -> None:
     if (event.get("source") or {}).get("userId") != user_id:
         logger.warning("許可外のuserIdからのイベントを無視")
         return
+    logger.info("受信イベントの形: %s", describe_shape(event))
     m = PAYLOAD_RE.fullmatch(extract_payload(event))
     if not m:
         return
     action, token = m.groups()
+    saved = proposals.load(token)
+    if saved is not None and (saved.get("kind", "shift") == "test") != (action == "test"):
+        logger.warning("提案の種類とボタンの種類が合わない")
+        return
     data = proposals.consume(token)
     if data is None:
         logger.warning("提案が存在しない/使用済み/期限切れ")
         notify.send("[ToTシフト登録] この確認は無効です（使用済みか期限切れ）。必要なら新しい提案を出してください")
+        return
+    if action == "test":
+        where = "postbackイベント" if event.get("type") == "postback" else "message.postback"
+        notify.send(f"[ToT] ボタンの受信を確認しました（受け取った形: {where}）。転記は何も起動していません")
         return
     if action == "no":
         notify.send("[ToTシフト登録] 取りやめました")

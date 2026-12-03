@@ -36,19 +36,27 @@ def _path(token: str, base: Path | None = None) -> Path | None:
     return (base or PROPOSAL_DIR) / f"{token}.json"
 
 
-def create(year: int, month: int, entries: list[Any], base: Path | None = None) -> str:
+def create(
+    year: int,
+    month: int,
+    entries: list[Any],
+    base: Path | None = None,
+    kind: str = "shift",
+    expire: timedelta | None = None,
+) -> str:
     d = base or PROPOSAL_DIR
     d.mkdir(parents=True, exist_ok=True)
     token = secrets.token_urlsafe(16)
     plan = entries_to_plan(entries)
     now = datetime.now(timezone.utc)
     data = {
+        "kind": kind,
         "year": year,
         "month": month,
         "plan": plan,
         "hash": plan_hash(plan),
         "created_at": now.isoformat(),
-        "expires_at": (now + timedelta(days=EXPIRE_DAYS)).isoformat(),
+        "expires_at": (now + (expire or timedelta(days=EXPIRE_DAYS))).isoformat(),
         "used": False,
     }
     with _lock:

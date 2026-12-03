@@ -4,6 +4,7 @@ import argparse
 import json
 import logging
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 import requests
@@ -101,12 +102,21 @@ def send_buttons(text: str, buttons: list[tuple[str, str]], dry_run: bool = Fals
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true")
+    ap.add_argument("--test-button", action="store_true", help="ボタン受信の動作確認用（転記とは無関係）")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--message", default="[ToT自動化] 通知テストです")
     args = ap.parse_args()
     common.setup_logging("notify")
+    if args.test_button:
+        import proposals
+
+        token = "dry-run-token" if args.dry_run else proposals.create(
+            0, 0, [], kind="test", expire=timedelta(minutes=30)
+        )
+        ok = send_buttons("ボタンの動作テストです", [("テストOK", f"tot:test:{token}")], args.dry_run)
+        return 0 if ok else 1
     if not args.test:
-        logger.error("--test を指定してください")
+        logger.error("--test か --test-button を指定してください")
         return 1
     return 0 if send(args.message, args.dry_run) else 1
 

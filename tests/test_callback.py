@@ -158,3 +158,33 @@ def test_hash_match_saves(monkeypatch, env):
     monkeypatch.setattr(job_a.notify, "send", lambda m, dry_run: True)
     job_a.run(2027, 1, False, True, proposal=t)
     assert drive["dry"] is False
+
+
+def test_test_button_replies_without_starting(env):
+    t = proposals.create(0, 0, [], kind="test", expire=timedelta(minutes=30))
+    assert post(env, ev(t, "test")) == 200
+    assert env["started"] == [] and "message.postback" in env["msgs"][-1]
+    assert proposals.load(t)["used"] is True
+    post(env, ev(t, "test"))
+    assert len(env["msgs"]) == 2 and "無効" in env["msgs"][-1]
+
+
+def test_test_button_postback_event_shape(env):
+    t = proposals.create(0, 0, [], kind="test", expire=timedelta(minutes=30))
+    post(env, {"type": "postback", "source": {"userId": USER}, "data": f"tot:test:{t}"})
+    assert "postbackイベント" in env["msgs"][-1] and env["started"] == []
+
+
+def test_kind_mismatch_never_starts(env):
+    t = proposals.create(0, 0, [], kind="test", expire=timedelta(minutes=30))
+    post(env, ev(t, "ok"))
+    assert env["started"] == [] and proposals.load(t)["used"] is False
+    s = proposals.create(2027, 1, env["entries"])
+    post(env, ev(s, "test"))
+    assert env["started"] == [] and proposals.load(s)["used"] is False
+
+
+def test_test_button_expired(env, tmp_path):
+    t = proposals.create(0, 0, [], kind="test", expire=timedelta(seconds=-1))
+    post(env, ev(t, "test"))
+    assert "無効" in env["msgs"][-1]
