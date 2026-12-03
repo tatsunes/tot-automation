@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 ID_SELECTORS = ["input[name='login_id']", "input[name='user_id']", "input[name='id']", "input[type='text']"]
 PW_SELECTORS = ["input[type='password']"]
 COMPANY_SELECTORS = ["input[name='company_code']", "input[name='company_id']"]
-SUBMIT_SELECTORS = ["button[type='submit']", "input[type='submit']", "button:has-text('ログイン')"]
+SUBMIT_SELECTORS = ["#login_button", "button[type='submit']", "input[type='submit']", "button:has-text('ログイン')"]
 
 ROLES = {
     "admin": ("TOT_ADMIN_LOGIN_URL", "TOT_ADMIN_ID", "TOT_ADMIN_PASSWORD"),
