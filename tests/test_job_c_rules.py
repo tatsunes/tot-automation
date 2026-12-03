@@ -103,3 +103,16 @@ def test_unknown_punches_hold():
 def test_config_override():
     r = ApprovalRules.from_config({"approval": {"max_hours": 10, "earliest_in": "07:00"}})
     assert r.max_hours == 10 and r.earliest_in == time(7, 0)
+
+
+def test_out_after_in_approved_is_not_half():
+    """出勤を承認済み（他者の承認待ち側に移動）でも、相方として渡せば退勤が「片方だけ」にならない。"""
+    pending_out = mk(rid="2", kind="退勤", t="19:00")
+    approved_in = mk(rid="1", kind="出勤", t="09:30", status="")
+    empty = DayContext(punches_known=True)
+    assert has(reasons(pending_out, [], empty), "片方だけ")
+    assert not has(reasons(pending_out, [approved_in], empty), "片方だけ")
+
+
+def test_duplicate_detected_against_approved():
+    assert has(reasons(mk(rid="2"), [mk(rid="1")]), "重複")

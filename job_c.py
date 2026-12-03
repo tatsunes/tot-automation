@@ -226,8 +226,12 @@ def run(dry_run: bool, max_pending: int | None = None, dump_path: str = "") -> i
     return 0 if sent else 4
 
 
-def approve_in_session(page, request_id: str, rules: ApprovalRules, now: datetime, shot: str) -> tuple[str, str]:
+def approve_in_session(
+    page, request_id: str, rules: ApprovalRules, now: datetime, shot: str, settled: list[StampRequest] | None = None
+) -> tuple[str, str]:
     """ログイン済みのpageで1件承認する。戻り値は (status, 理由)。
+    settled: 他者の承認待ち・確定済みの申請（機械チェックの相方・重複確認用）。Noneなら読む。
+    一括処理では呼び出し側が同じリストを使い回し、承認できた申請はここに足される。
     status: done=承認して移動を確認 / skipped=すでに承認待ちにない(他者待ち・確定済み) / failed=確認失敗(押していない or 移動未確認)。
     """
     import job_b
@@ -247,10 +251,11 @@ def approve_in_session(page, request_id: str, rules: ApprovalRules, now: datetim
         return "failed", "Reset巻の申請ではない"
     if not ap.filter_effective(page):
         return "failed", "絞り込み状態が変わった"
+    if settled is None:
+        settled = ap.read_settled_requests(page)
     list_url = admin_timecard.daily_list_url(page)
-    ap.switch_tab(page, ap.TAB_PENDING)
     contexts, _ = collect_contexts(page, list_url, [target])
-    machine = check_request(target, pending, contexts.get(request_id, DayContext()), rules, now)
+    machine = check_request(target, pending + settled, contexts.get(request_id, DayContext()), rules, now)
     if machine:
         return "failed", f"機械チェックに該当: {machine}"
     # collect_contexts が画面遷移するため、承認待ち一覧に戻って押す
@@ -269,6 +274,7 @@ def approve_in_session(page, request_id: str, rules: ApprovalRules, now: datetim
     where = ap.locate_request(page, request_id)
     logger.info("押下後の所在: %s", where)
     if where in ("others", "finished"):
+        settled.append(target)  # 同じ人の相方の機械チェックで「承認済み」として見えるようにする
         return "done", where
     return "failed", f"押下後も移動を確認できない({where})"
 
@@ -357,11 +363,23 @@ def approve_ids_file(path: str, send: bool) -> int:
             if not login.login(page, "admin"):
                 res.reason = "ログイン失敗"
             else:
+                import job_b
+
+                job_b.dismiss_welcome_modal(page)
+                settled: list[StampRequest] = []
+                ap.open_approval(page)
+                if ap.apply_filter(page):
+                    settled = ap.read_settled_requests(page)
+                    logger.info("他者の承認待ち・確定済みの打刻申請: %d件", len(settled))
+                else:
+                    res.reason = "絞り込みを確認できない(初回読み取り)"
+
                 def fn(rid: str) -> tuple[str, str]:
                     shot = str(common.BASE_DIR / "screenshots" / f"{datetime.now():%Y%m%d_%H%M%S}_approve_{rid}")
-                    return approve_in_session(page, rid, rules, now, shot)
+                    return approve_in_session(page, rid, rules, now, shot, settled)
 
-                res = process_ids(ids, fn)
+                if not res.reason:
+                    res = process_ids(ids, fn)
         finally:
             browser.close()
     text = build_batch_notice(res, len(ids))

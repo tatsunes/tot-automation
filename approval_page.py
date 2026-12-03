@@ -198,3 +198,14 @@ def locate_request(page: Page, request_id: str) -> str:
             if any(r.request_id == request_id for r in read_stamp_requests(page)):
                 return key
     return "none"
+
+
+def read_settled_requests(page: Page) -> list[StampRequest]:
+    """「他者の承認待ち」「確定済み」の打刻申請を読む（Reset巻の絞り込みのまま）。承認済みの相方・重複の確認用。"""
+    out: list[StampRequest] = []
+    for tab in (TAB_OTHERS, TAB_FINISHED):
+        page.locator(f"a:has-text('{tab}')").first.click()
+        page.wait_for_load_state("networkidle")
+        if read_counts(page)[CATEGORIES[1]]:
+            out += read_stamp_requests(page)
+    return out
