@@ -18,6 +18,10 @@ def _key(day: date, kind: str) -> str:
     return f"{day:%Y-%m-%d}:{kind}"
 
 
+def is_submitted(state: dict[str, str], day: date, kind: str) -> bool:
+    return _key(day, kind) in state
+
+
 def load(path: Path = STATE_FILE) -> dict[str, str]:
     # 壊れていても落とさない（空扱い。二重申請より通知の方が安全側なので壊れたファイルは退避）
     if not path.exists():

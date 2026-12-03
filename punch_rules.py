@@ -92,3 +92,31 @@ def decide(rec: DayRecord, rules: Rules = Rules()) -> Decision:
 def decide_period(records: list[DayRecord], today: date, rules: Rules = Rules()) -> list[Decision]:
     start, end = target_period(today)
     return [decide(r, rules) for r in sorted(records, key=lambda r: r.day) if start <= r.day <= end]
+
+
+def select_candidates(
+    records: list[DayRecord], today: date, submitted_state: dict[str, str]
+) -> list[DayRecord]:
+    # タイムカードでエラー判定の日 + 公休でなく打刻が欠け、申請中でも申請済みでもない日
+    start, end = target_period(today)
+
+    def missing(r: DayRecord) -> bool:
+        if r.is_day_off:
+            return False
+        need_in = (
+            r.clock_in is None
+            and not r.pending_in
+            and f"{r.day:%Y-%m-%d}:{IN}" not in submitted_state
+        )
+        need_out = (
+            r.clock_out is None
+            and not r.pending_out
+            and f"{r.day:%Y-%m-%d}:{OUT}" not in submitted_state
+        )
+        return need_in or need_out
+
+    return [
+        r
+        for r in sorted(records, key=lambda r: r.day)
+        if start <= r.day <= end and (r.has_error or missing(r))
+    ]

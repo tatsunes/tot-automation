@@ -92,3 +92,24 @@ def test_period_excludes_today_and_older():
     today = date(2026, 12, 7)
     recs = [rec(date(2026, 10, 31)), rec(date(2026, 11, 1)), rec(date(2026, 12, 6)), rec(today)]
     assert [d.day for d in decide_period(recs, today)] == [date(2026, 11, 1), date(2026, 12, 6)]
+
+
+def test_select_candidates():
+    from datetime import date, time
+
+    from punch_rules import DayRecord, select_candidates
+
+    today = date(2026, 12, 3)
+    full = dict(clock_in=time(9, 20), clock_out=time(20, 0))
+    recs = [
+        DayRecord(date(2026, 11, 2), False, **full),  # 正常
+        DayRecord(date(2026, 11, 3), True, **full),  # エラー判定
+        DayRecord(date(2026, 11, 4), False, clock_in=time(9, 20)),  # 退勤欠け
+        DayRecord(date(2026, 11, 5), False, is_day_off=True),  # 公休
+        DayRecord(date(2026, 11, 6), False, clock_in=time(9, 20), pending_out=True),  # 申請中
+        DayRecord(date(2026, 11, 9), False, clock_in=time(9, 20)),  # 申請済み
+        DayRecord(date(2026, 12, 3), False),  # 期間外
+    ]
+    state = {"2026-11-09:退勤": "x"}
+    days = [r.day.day for r in select_candidates(recs, today, state)]
+    assert days == [3, 4]

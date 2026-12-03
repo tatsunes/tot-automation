@@ -21,6 +21,7 @@ from punch_rules import (
     Rules,
     decide,
     decide_period,
+    select_candidates,
     target_period,
 )
 
@@ -48,12 +49,18 @@ def build_message(
     failures: list[str],
     dry_run: bool,
     done: list[date] | None = None,
+    stats: tuple[int, int, int] | None = None,
+    mismatches: list[tuple[date, bool, bool]] | None = None,
 ) -> str:
     start, end = target_period(today)
     requests = [d for d in decisions if d.action is Action.REQUEST]
     notifies = [d for d in decisions if d.action is Action.NOTIFY]
     tag = "（dry-run: 申請はしていません）" if dry_run else ""
     lines = [f"[ToT打刻エラー修正]{tag}", f"対象期間: {start:%Y/%m/%d}〜{end:%Y/%m/%d}"]
+    if stats is not None:
+        lines.append(
+            f"候補{stats[0]}日 / 編集画面を開いた{stats[1]}日 / うちエラー{stats[2]}日"
+        )
     label = "打刻申請予定" if dry_run else "打刻申請"
     lines.append(f"■ {label}: {len(requests)}件")
     for d in requests:
@@ -64,11 +71,17 @@ def build_message(
         lines.append(f"・{fmt_day(d.day)} {body}{mark}")
     lines.append(f"■ 要確認（申請していません）: {len(notifies)}件")
     lines += [f"・{fmt_day(d.day)} {d.reason}" for d in notifies]
+    if mismatches:
+        lines.append(f"■ 見た目の判定とずれた日: {len(mismatches)}件")
+        for d, tc, ed in mismatches:
+            lines.append(
+                f"・{fmt_day(d)} タイムカード={'エラー' if tc else '正常'} / 編集画面={'エラー' if ed else 'メッセージなし'}"
+            )
     if failures:
         lines.append(f"■ 失敗: {len(failures)}件")
         lines += [f"・{f}" for f in failures]
     if not requests and not notifies and not failures:
-        lines.append("エラー行はありませんでした")
+        lines.append("エラー勤務はありませんでした")
     return "\n".join(lines)
 
 
@@ -202,14 +215,12 @@ def back_to_timecard(page: Page, year: int, month: int) -> None:
     timecard.goto_month(page, year, month)
 
 
-def process_request(
-    page: Page, dec: Decision, remark: str, dry_run: bool, require_error: bool = True
-) -> bool:
+def has_edit_error(page: Page) -> bool:
+    return EDIT_ERROR_TEXT in page.inner_text("body")
+
+
+def fill_and_submit(page: Page, dec: Decision, remark: str, dry_run: bool) -> bool:
     day = dec.day
-    open_punch_request(page, day)
-    # 編集画面の「エラー勤務」表示で二重確認（タイムカード側の検出が外れた場合の歯止め）
-    if require_error and EDIT_ERROR_TEXT not in page.inner_text("body"):
-        raise RuntimeError(f"{fmt_day(day)} 編集画面にエラー勤務の表示がないため申請しない")
     fill_punch_form(page, day, dec.requests, remark)
     page.screenshot(
         path=str(common.screenshot_path(f"edit_{day:%Y%m%d}")), full_page=True
@@ -237,6 +248,8 @@ def run(today: date, dry_run: bool, probe: date | None, send: bool) -> int:
     records: list[DayRecord] = []
     decisions: list[Decision] = []
     done: list[date] = []
+    mismatches: list[tuple[date, bool, bool]] = []
+    n_cand = opened = edit_errors = 0
 
     with sync_playwright() as p:
         browser = login.launch(p)
@@ -249,35 +262,62 @@ def run(today: date, dry_run: bool, probe: date | None, send: bool) -> int:
                 for ym in months:
                     timecard.goto_month(page, *ym)
                     records += timecard.read_month(page)
-                decisions = submitted.apply_submitted(
-                    decide_period(records, today, rules), submitted.load()
-                )
+                state = submitted.load()
+                cands = select_candidates(records, today, state)
                 if probe is not None:
-                    # 編集画面の動作確認用: 指定日をエラー行とみなしてREQUEST判定を作る（dry-run専用）
                     src = next((r for r in records if r.day == probe), None)
                     if src is None:
                         failures.append(f"probe日 {probe} が読み取り対象にない")
-                    else:
-                        decisions.append(
-                            decide(dataclasses.replace(src, has_error=True), rules)
-                        )
-                for dec in [d for d in decisions if d.action is Action.REQUEST]:
+                    elif src not in cands:
+                        cands.append(src)
+                cand_days = {c.day for c in cands}
+                # 候補日以外は従来判定（エラーなし=SKIP）
+                decisions = [
+                    d for d in decide_period(records, today, rules)
+                    if d.day not in cand_days
+                ]
+                n_cand = len(cands)
+                logger.info("候補日=%d: %s", n_cand, [fmt_day(c.day) for c in cands])
+                for rec in cands:
+                    day = rec.day
                     try:
-                        timecard.goto_month(page, dec.day.year, dec.day.month)
-                        if process_request(
-                            page, dec, remark, dry_run, dec.day != probe
-                        ):
-                            done.append(dec.day)
+                        timecard.goto_month(page, day.year, day.month)
+                        open_punch_request(page, day)
+                        opened += 1
+                        edit_err = has_edit_error(page) or day == probe
+                        if edit_err:
+                            edit_errors += 1
+                        if rec.has_error != edit_err and day != probe:
+                            mismatches.append((day, rec.has_error, edit_err))
+                        logger.info(
+                            "%s 編集画面: エラー勤務=%s (タイムカード判定=%s)",
+                            fmt_day(day), edit_err, rec.has_error,
+                        )
+                        if edit_err:
+                            dec = submitted.apply_submitted(
+                                [decide(dataclasses.replace(rec, has_error=True), rules)],
+                                state,
+                            )[0]
                         else:
-                            failures.append(f"{fmt_day(dec.day)} 申請に失敗")
-                        back_to_timecard(page, dec.day.year, dec.day.month)
+                            dec = Decision(day, Action.SKIP, reason="編集画面にエラー勤務なし")
+                        decisions.append(dec)
+                        if dec.action is Action.REQUEST:
+                            if fill_and_submit(page, dec, remark, dry_run):
+                                done.append(day)
+                            else:
+                                failures.append(f"{fmt_day(day)} 申請に失敗")
+                        back_to_timecard(page, day.year, day.month)
                     except Exception as e:
-                        logger.exception("%s の処理に失敗", fmt_day(dec.day))
-                        failures.append(f"{fmt_day(dec.day)} {type(e).__name__}: {e}")
+                        logger.exception("%s の処理に失敗", fmt_day(day))
+                        failures.append(f"{fmt_day(day)} {type(e).__name__}: {e}")
                         page.screenshot(
-                            path=str(common.screenshot_path(f"fail_{dec.day:%Y%m%d}")),
+                            path=str(common.screenshot_path(f"fail_{day:%Y%m%d}")),
                             full_page=True,
                         )
+                        try:
+                            timecard.goto_month(page, day.year, day.month)
+                        except Exception:
+                            logger.exception("タイムカードへ戻れない")
         except Exception as e:
             logger.exception("ジョブB失敗")
             failures.append(f"{type(e).__name__}: {e}")
@@ -298,8 +338,13 @@ def run(today: date, dry_run: bool, probe: date | None, send: bool) -> int:
         len(by_action[Action.NOTIFY]),
         len(by_action[Action.SKIP]),
     )
+    logger.info(
+        "候補=%d 編集画面を開いた=%d エラー勤務=%d ずれ=%d",
+        n_cand, opened, edit_errors, len(mismatches),
+    )
     msg = build_message(
-        today, decisions, failures, dry_run, done if not dry_run else None
+        today, decisions, failures, dry_run, done if not dry_run else None,
+        stats=(n_cand, opened, edit_errors), mismatches=mismatches,
     )
     # 開発中は実送信しない（送信は --send 指定時のみ）
     notify.send(msg, dry_run=not send)
